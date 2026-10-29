@@ -64,46 +64,145 @@ function getCurrentVideoUrl() {
   } catch { return null; }
 }
 
+const MAX_TOAST_SHORT = 280;
+const MAX_TOAST_FULL = 8000;
 let toastTimer = null;
 
+// Buttons awaiting a transcribe result, keyed by the client id sent to the
+// background script. Lets async queue status updates find the right button.
+const pendingButtons = new Map();
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (!msg || msg.type !== "transcribe_status") return;
+  const entry = pendingButtons.get(msg.clientId);
+  if (!entry) return;
+  if (msg.stage === "queued") {
+    showQueued(entry.btn, Number(msg.position) || 1);
+  } else if (msg.stage === "transcribing") {
+    showWorking(entry.btn);
+  }
+  entry.armTimeout();
+});
+
+function summarizeError(raw) {
+  const full = String(raw ?? "");
+  let s = full.replace(/\s+/g, " ").trim();
+  // Cut off noisy machine details — keep the first human-readable part.
+  const cutMarkers = [
+    "Traceback:", "Traceback ", "  File \"", 'File "/',
+    "Diagnostic:", "diagnostic:", "recipe `transcribe` failed",
+  ];
+  let cut = s.length;
+  for (const m of cutMarkers) {
+    const i = s.indexOf(m);
+    if (i >= 0 && i < cut) cut = i;
+  }
+  s = s.slice(0, cut).trim();
+  // Collapse repeated "Error:" prefixes ("Error: ... Error: ..." -> one).
+  s = s.replace(/^(Error:\s*)+/i, "Error: ");
+  s = s.replace(/(\bError:\s*){2,}/gi, "Error: ");
+
+  // Friendly mapping for known failures.
+  if (/HTTP Error 429|Too Many Requests/i.test(full)) {
+    return {
+      short: "YouTube rate-limited caption download (HTTP 429). Wait a bit and retry.",
+      full,
+    };
+  }
+  const subMatch = full.match(/Unable to download video subtitles[^.]*\.?/i);
+  if (subMatch) {
+    return { short: "Captions unavailable: " + subMatch[0].trim(), full };
+  }
+  if (/CaptionsBlocked/i.test(full)) {
+    return { short: "Captions blocked/unavailable for this video.", full };
+  }
+  if (!s) s = "Transcription failed (unknown error)";
+  if (s.length > MAX_TOAST_SHORT) s = s.slice(0, MAX_TOAST_SHORT - 1).trimEnd() + "…";
+  return { short: s, full };
+}
+
 function showToast(message, isError) {
+  const { short, full } = isError
+    ? summarizeError(message)
+    : { short: String(message), full: String(message) };
+  const fullCapped =
+    full.length > MAX_TOAST_FULL ? full.slice(0, MAX_TOAST_FULL) + "…[truncated]" : full;
+
   let t = document.getElementById(STATUS_TOAST_ID);
   if (!t) {
     t = document.createElement("div");
     t.id = STATUS_TOAST_ID;
     t.style.cssText =
       "position:fixed;bottom:24px;right:24px;z-index:99999;" +
-      "padding:10px 18px;border-radius:8px;" +
-      "font:500 14px/1.4 system-ui,sans-serif;" +
-      "transition:opacity .3s;pointer-events auto;cursor:pointer";
-    t.style.width = "auto";
+      "padding:10px 14px;border-radius:8px;" +
+      "font:500 13px/1.4 system-ui,sans-serif;" +
+      "transition:opacity .3s;cursor:pointer;" +
+      "max-width:min(380px,calc(100vw - 48px));box-sizing:border-box;" +
+      "overflow-wrap:anywhere;word-break:break-word;white-space:normal;";
     t.title = "Click to dismiss";
-    t.style.cursor = "pointer";
-    // Add copy button for error messages
-    if (isError) {
-      const copyBtn = document.createElement("span");
-      copyBtn.style.cssText =
-        "float:right;cursor:pointer;margin-left:8px;padding:2px 6px;font-size:12px;" +
-        "background:rgba(255,255,255,.2);border-radius:3px;";
-      copyBtn.title = "Copy error";
-      copyBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        navigator.clipboard.writeText(message).then(() => {
-          const originalText = copyBtn.textContent;
-          copyBtn.textContent = "Copied!";
-          setTimeout(() => { copyBtn.textContent = "Copy"; }, 2000);
-        });
-      });
-      copyBtn.textContent = "Copy";
-      t.appendChild(copyBtn);
-    }
-    t.addEventListener("click", () => {
+    t.addEventListener("click", (e) => {
+      // Let button clicks inside the toast do their own thing.
+      if (e.target.closest("button")) return;
       t.style.opacity = "0";
     });
     document.body.appendChild(t);
   }
-  t.textContent = message;
-  t.style.background = isError ? "rgba(200,0,0,.9)" : "rgba(0,0,0,.85)";
+  t.replaceChildren();
+  t.title = fullCapped;
+
+  const msgEl = document.createElement("div");
+  msgEl.textContent = short;
+  t.appendChild(msgEl);
+
+  if (isError) {
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:6px;margin-top:8px;";
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.textContent = "Copy";
+    copyBtn.title = "Copy full error";
+    copyBtn.style.cssText =
+      "cursor:pointer;padding:2px 8px;font-size:12px;color:#fff;" +
+      "background:rgba(255,255,255,.2);border:0;border-radius:4px;";
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const done = () => {
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 2000);
+      };
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(fullCapped).then(done, () => {
+          copyBtn.textContent = "Copy failed";
+        });
+      } else {
+        copyBtn.textContent = "Copy failed";
+      }
+    });
+    const detailsBtn = document.createElement("button");
+    detailsBtn.type = "button";
+    detailsBtn.textContent = "Details";
+    detailsBtn.title = "Show full error";
+    detailsBtn.style.cssText = copyBtn.style.cssText;
+    const pre = document.createElement("pre");
+    pre.textContent = fullCapped;
+    pre.style.cssText =
+      "display:none;margin:8px 0 0;padding:8px;border-radius:4px;" +
+      "background:rgba(0,0,0,.35);font:400 11px/1.4 ui-monospace,monospace;" +
+      "white-space:pre-wrap;max-height:200px;overflow:auto;" +
+      "overflow-wrap:anywhere;word-break:break-word;";
+    detailsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const open = pre.style.display !== "none";
+      pre.style.display = open ? "none" : "block";
+      detailsBtn.textContent = open ? "Details" : "Hide";
+    });
+    row.appendChild(copyBtn);
+    row.appendChild(detailsBtn);
+    t.appendChild(row);
+    t.appendChild(pre);
+  }
+
+  t.style.background = isError ? "rgba(200,0,0,.92)" : "rgba(0,0,0,.85)";
   t.style.color = "#fff";
   t.style.opacity = "1";
   clearTimeout(toastTimer);
@@ -141,13 +240,27 @@ function spinnerEl() {
   return spinner;
 }
 
+function showWorking(btn) {
+  btn.setAttribute("aria-label", "Transcribing");
+  btn.title = "Transcribing";
+  btn.replaceChildren(spinnerEl());
+}
+
+function showQueued(btn, position) {
+  const label = "Queued — position " + position;
+  const badge = document.createElement("span");
+  badge.textContent = String(position);
+  badge.style.cssText = "font:700 13px/1 system-ui,sans-serif;color:#fff;";
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+  btn.replaceChildren(badge);
+}
+
 function handleClick(btn, url) {
   if (btn.dataset.transcribing) return;
   btn.dataset.transcribing = "1";
   btn.style.transform = "scale(0.9)";
-  btn.setAttribute("aria-label", "Transcribing");
-  btn.title = "Transcribing";
-  btn.replaceChildren(spinnerEl());
+  showWorking(btn);
 
   try {
     if (!chrome.runtime?.id) {
@@ -161,16 +274,26 @@ function handleClick(btn, url) {
     return;
   }
 
-  const timeout = setTimeout(() => {
-    resetBtn(btn);
-    showToast("Operation timed out after 30 minutes", true);
-  }, OPERATION_TIMEOUT_MS);
+  const clientId =
+    "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  let timer = null;
+  const armTimeout = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      pendingButtons.delete(clientId);
+      resetBtn(btn);
+      showToast("Operation timed out after 30 minutes", true);
+    }, OPERATION_TIMEOUT_MS);
+  };
+  armTimeout();
+  pendingButtons.set(clientId, { btn, armTimeout });
 
   try {
     chrome.runtime.sendMessage(
-      { action: "transcribe", url },
+      { action: "transcribe", url, clientId },
       (response) => {
-        clearTimeout(timeout);
+        clearTimeout(timer);
+        pendingButtons.delete(clientId);
         resetBtn(btn);
 
         if (chrome.runtime.lastError || response?.status === "error") {
@@ -200,7 +323,8 @@ function handleClick(btn, url) {
       },
     );
   } catch (e) {
-    clearTimeout(timeout);
+    clearTimeout(timer);
+    pendingButtons.delete(clientId);
     resetBtn(btn);
     showToast("Extension error: " + (e.message || "context invalidated") + " — reload the page", true);
   }
