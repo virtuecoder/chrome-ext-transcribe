@@ -1,6 +1,9 @@
 const BTN_CLASS = "jk-yt-transcribe-btn";
 const STATUS_TOAST_ID = "jk-yt-transcribe-toast";
-const OPERATION_TIMEOUT_MS = 30 * 60 * 1000;
+// Long videos transcribed by Whisper on CPU can take well over 30 minutes;
+// keep the client watchdog longer than the native host's transcription limit
+// so the host's specific error (with its override hint) is what the user sees.
+const OPERATION_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 
 function micSvg(size) {
   const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -282,7 +285,9 @@ function handleClick(btn, url) {
     timer = setTimeout(() => {
       pendingButtons.delete(clientId);
       resetBtn(btn);
-      showToast("Operation timed out after 30 minutes", true);
+      const limit = OPERATION_TIMEOUT_MS / (60 * 60 * 1000);
+      const limitText = limit === 1 ? "1 hour" : `${limit} hours`;
+      showToast(`Operation timed out after ${limitText}`, true);
     }, OPERATION_TIMEOUT_MS);
   };
   armTimeout();
