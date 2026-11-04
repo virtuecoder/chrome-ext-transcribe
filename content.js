@@ -106,6 +106,16 @@ function summarizeError(raw) {
   s = s.replace(/(\bError:\s*){2,}/gi, "Error: ");
 
   // Friendly mapping for known failures.
+  if (/YouTube is blocking automated requests/i.test(full)) {
+    // Our own actionable message (429 / bot check): keep the cookie advice.
+    const blocked = full.match(/YouTube is blocking automated requests[^)]*\)[^.]*\./i);
+    return {
+      short: blocked
+        ? blocked[0].trim()
+        : "YouTube is blocking automated requests from this network. Wait a few minutes and retry.",
+      full,
+    };
+  }
   if (/HTTP Error 429|Too Many Requests/i.test(full)) {
     return {
       short: "YouTube rate-limited caption download (HTTP 429). Wait a bit and retry.",
