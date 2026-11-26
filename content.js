@@ -72,16 +72,14 @@ const MAX_TOAST_FULL = 8000;
 let toastTimer = null;
 
 // Buttons awaiting a transcribe result, keyed by the client id sent to the
-// background script. Lets async queue status updates find the right button.
+// background script. Lets async status updates find the right button.
 const pendingButtons = new Map();
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (!msg || msg.type !== "transcribe_status") return;
   const entry = pendingButtons.get(msg.clientId);
   if (!entry) return;
-  if (msg.stage === "queued") {
-    showQueued(entry.btn, Number(msg.position) || 1);
-  } else if (msg.stage === "transcribing") {
+  if (msg.stage === "transcribing") {
     showWorking(entry.btn);
   }
   entry.armTimeout();
@@ -257,16 +255,6 @@ function showWorking(btn) {
   btn.setAttribute("aria-label", "Transcribing");
   btn.title = "Transcribing";
   btn.replaceChildren(spinnerEl());
-}
-
-function showQueued(btn, position) {
-  const label = "Queued — position " + position;
-  const badge = document.createElement("span");
-  badge.textContent = String(position);
-  badge.style.cssText = "font:700 13px/1 system-ui,sans-serif;color:#fff;";
-  btn.setAttribute("aria-label", label);
-  btn.title = label;
-  btn.replaceChildren(badge);
 }
 
 function handleClick(btn, url) {

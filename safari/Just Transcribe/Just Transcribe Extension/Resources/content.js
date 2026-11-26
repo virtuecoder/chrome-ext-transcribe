@@ -1,0 +1,463 @@
+const BTN_CLASS = "jk-yt-transcribe-btn";
+const STATUS_TOAST_ID = "jk-yt-transcribe-toast";
+// Long videos transcribed by Whisper on CPU can take well over 30 minutes;
+// keep the client watchdog longer than the native host's transcription limit
+// so the host's specific error (with its override hint) is what the user sees.
+const OPERATION_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+
+function micSvg(size) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("width", String(size)); s.setAttribute("height", String(size));
+  s.setAttribute("viewBox", "0 0 24 24");
+  s.setAttribute("fill", "none"); s.setAttribute("stroke", "#fff");
+  s.setAttribute("stroke-width", "2");
+  s.setAttribute("stroke-linecap", "round");
+  s.setAttribute("stroke-linejoin", "round");
+  const d1 = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  d1.setAttribute("d", "M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z");
+  s.appendChild(d1);
+  const d2 = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  d2.setAttribute("d", "M19 10v2a7 7 0 0 1-14 0v-2");
+  s.appendChild(d2);
+  const l1 = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  l1.setAttribute("x1", "12"); l1.setAttribute("y1", "19");
+  l1.setAttribute("x2", "12"); l1.setAttribute("y2", "23");
+  s.appendChild(l1);
+  const l2 = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  l2.setAttribute("x1", "8"); l2.setAttribute("y1", "23");
+  l2.setAttribute("x2", "16"); l2.setAttribute("y2", "23");
+  s.appendChild(l2);
+  return s;
+}
+
+function checkSvg() {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("width", "24"); s.setAttribute("height", "24");
+  s.setAttribute("viewBox", "0 0 24 24");
+  s.setAttribute("fill", "none"); s.setAttribute("stroke", "#4caf50");
+  s.setAttribute("stroke-width", "3");
+  s.setAttribute("stroke-linecap", "round");
+  s.setAttribute("stroke-linejoin", "round");
+  const p = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+  p.setAttribute("points", "20 6 9 17 4 12");
+  s.appendChild(p);
+  return s;
+}
+
+function getVideoUrl(el) {
+  try {
+    const anchor =
+      el.closest("a.ytLockupViewModelContentImage") ||
+      el.closest("a#thumbnail") ||
+      el.closest("a[href*='watch?v=']");
+    if (!anchor) return null;
+    const href = anchor.getAttribute("href");
+    if (!href) return null;
+    const url = new URL(href, location.origin);
+    const videoId = url.pathname === "/watch" && url.searchParams.get("v");
+    return videoId ? "https://www.youtube.com/watch?v=" + videoId : null;
+  } catch { return null; }
+}
+
+function getCurrentVideoUrl() {
+  try {
+    const url = new URL(location.href);
+    const videoId = url.pathname === "/watch" && url.searchParams.get("v");
+    return videoId ? "https://www.youtube.com/watch?v=" + videoId : null;
+  } catch { return null; }
+}
+
+const MAX_TOAST_SHORT = 280;
+const MAX_TOAST_FULL = 8000;
+let toastTimer = null;
+
+// Buttons awaiting a transcribe result, keyed by the client id sent to the
+// background script. Lets async status updates find the right button.
+const pendingButtons = new Map();
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (!msg || msg.type !== "transcribe_status") return;
+  const entry = pendingButtons.get(msg.clientId);
+  if (!entry) return;
+  if (msg.stage === "transcribing") {
+    showWorking(entry.btn);
+  }
+  entry.armTimeout();
+});
+
+function summarizeError(raw) {
+  const full = String(raw ?? "");
+  let s = full.replace(/\s+/g, " ").trim();
+  // Cut off noisy machine details — keep the first human-readable part.
+  const cutMarkers = [
+    "Traceback:", "Traceback ", "  File \"", 'File "/',
+    "Diagnostic:", "diagnostic:", "recipe `transcribe` failed",
+  ];
+  let cut = s.length;
+  for (const m of cutMarkers) {
+    const i = s.indexOf(m);
+    if (i >= 0 && i < cut) cut = i;
+  }
+  s = s.slice(0, cut).trim();
+  // Collapse repeated "Error:" prefixes ("Error: ... Error: ..." -> one).
+  s = s.replace(/^(Error:\s*)+/i, "Error: ");
+  s = s.replace(/(\bError:\s*){2,}/gi, "Error: ");
+
+  // Friendly mapping for known failures.
+  if (/YouTube is blocking automated requests/i.test(full)) {
+    // Our own actionable message (429 / bot check): keep the cookie advice.
+    const blocked = full.match(/YouTube is blocking automated requests[^)]*\)[^.]*\./i);
+    return {
+      short: blocked
+        ? blocked[0].trim()
+        : "YouTube is blocking automated requests from this network. Wait a few minutes and retry.",
+      full,
+    };
+  }
+  if (/HTTP Error 429|Too Many Requests/i.test(full)) {
+    return {
+      short: "YouTube rate-limited caption download (HTTP 429). Wait a bit and retry.",
+      full,
+    };
+  }
+  const subMatch = full.match(/Unable to download video subtitles[^.]*\.?/i);
+  if (subMatch) {
+    return { short: "Captions unavailable: " + subMatch[0].trim(), full };
+  }
+  if (/CaptionsBlocked/i.test(full)) {
+    return { short: "Captions blocked/unavailable for this video.", full };
+  }
+  if (!s) s = "Transcription failed (unknown error)";
+  if (s.length > MAX_TOAST_SHORT) s = s.slice(0, MAX_TOAST_SHORT - 1).trimEnd() + "…";
+  return { short: s, full };
+}
+
+function showToast(message, isError) {
+  const { short, full } = isError
+    ? summarizeError(message)
+    : { short: String(message), full: String(message) };
+  const fullCapped =
+    full.length > MAX_TOAST_FULL ? full.slice(0, MAX_TOAST_FULL) + "…[truncated]" : full;
+
+  let t = document.getElementById(STATUS_TOAST_ID);
+  if (!t) {
+    t = document.createElement("div");
+    t.id = STATUS_TOAST_ID;
+    t.style.cssText =
+      "position:fixed;bottom:24px;right:24px;z-index:99999;" +
+      "padding:10px 14px;border-radius:8px;" +
+      "font:500 13px/1.4 system-ui,sans-serif;" +
+      "transition:opacity .3s;cursor:pointer;" +
+      "max-width:min(380px,calc(100vw - 48px));box-sizing:border-box;" +
+      "overflow-wrap:anywhere;word-break:break-word;white-space:normal;";
+    t.title = "Click to dismiss";
+    t.addEventListener("click", (e) => {
+      // Let button clicks inside the toast do their own thing.
+      if (e.target.closest("button")) return;
+      t.style.opacity = "0";
+    });
+    document.body.appendChild(t);
+  }
+  t.replaceChildren();
+  t.title = fullCapped;
+
+  const msgEl = document.createElement("div");
+  msgEl.textContent = short;
+  t.appendChild(msgEl);
+
+  if (isError) {
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:6px;margin-top:8px;";
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.textContent = "Copy";
+    copyBtn.title = "Copy full error";
+    copyBtn.style.cssText =
+      "cursor:pointer;padding:2px 8px;font-size:12px;color:#fff;" +
+      "background:rgba(255,255,255,.2);border:0;border-radius:4px;";
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const done = () => {
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 2000);
+      };
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(fullCapped).then(done, () => {
+          copyBtn.textContent = "Copy failed";
+        });
+      } else {
+        copyBtn.textContent = "Copy failed";
+      }
+    });
+    const detailsBtn = document.createElement("button");
+    detailsBtn.type = "button";
+    detailsBtn.textContent = "Details";
+    detailsBtn.title = "Show full error";
+    detailsBtn.style.cssText = copyBtn.style.cssText;
+    const pre = document.createElement("pre");
+    pre.textContent = fullCapped;
+    pre.style.cssText =
+      "display:none;margin:8px 0 0;padding:8px;border-radius:4px;" +
+      "background:rgba(0,0,0,.35);font:400 11px/1.4 ui-monospace,monospace;" +
+      "white-space:pre-wrap;max-height:200px;overflow:auto;" +
+      "overflow-wrap:anywhere;word-break:break-word;";
+    detailsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const open = pre.style.display !== "none";
+      pre.style.display = open ? "none" : "block";
+      detailsBtn.textContent = open ? "Details" : "Hide";
+    });
+    row.appendChild(copyBtn);
+    row.appendChild(detailsBtn);
+    t.appendChild(row);
+    t.appendChild(pre);
+  }
+
+  t.style.background = isError ? "rgba(200,0,0,.92)" : "rgba(0,0,0,.85)";
+  t.style.color = "#fff";
+  t.style.opacity = "1";
+  clearTimeout(toastTimer);
+  if (isError) {
+    toastTimer = null;
+  } else {
+    toastTimer = setTimeout(() => { t.style.opacity = "0"; }, 4000);
+  }
+}
+
+function resetBtn(btn) {
+  delete btn.dataset.transcribing;
+  btn.style.transform = "";
+  btn.style.background = "rgba(0,0,0,.3)";
+  btn.setAttribute("aria-label", "Transcribe");
+  btn.title = "Transcribe";
+  btn.replaceChildren(micSvg(24));
+}
+
+function spinnerEl() {
+  const styleId = "jk-yt-transcribe-spinner-style";
+  if (!document.getElementById(styleId)) {
+    const style = document.createElement("style");
+    style.id = styleId;
+    style.textContent =
+      "@keyframes jk-yt-transcribe-spin { to { transform: rotate(360deg); } }";
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  const spinner = document.createElement("span");
+  spinner.style.cssText =
+    "display:block;width:20px;height:20px;border:3px solid rgba(255,255,255,.35);" +
+    "border-top-color:#fff;border-radius:50%;" +
+    "animation:jk-yt-transcribe-spin .8s linear infinite;";
+  return spinner;
+}
+
+function showWorking(btn) {
+  btn.setAttribute("aria-label", "Transcribing");
+  btn.title = "Transcribing";
+  btn.replaceChildren(spinnerEl());
+}
+
+function handleClick(btn, url) {
+  if (btn.dataset.transcribing) return;
+  btn.dataset.transcribing = "1";
+  btn.style.transform = "scale(0.9)";
+  showWorking(btn);
+
+  try {
+    if (!chrome.runtime?.id) {
+      showToast("Extension context lost — reload the page", true);
+      resetBtn(btn);
+      return;
+    }
+  } catch {
+    showToast("Extension context lost — reload the page", true);
+    resetBtn(btn);
+    return;
+  }
+
+  const clientId =
+    "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  let timer = null;
+  const armTimeout = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      pendingButtons.delete(clientId);
+      resetBtn(btn);
+      const limit = OPERATION_TIMEOUT_MS / (60 * 60 * 1000);
+      const limitText = limit === 1 ? "1 hour" : `${limit} hours`;
+      showToast(`Operation timed out after ${limitText}`, true);
+    }, OPERATION_TIMEOUT_MS);
+  };
+  armTimeout();
+  pendingButtons.set(clientId, { btn, armTimeout });
+
+  try {
+    chrome.runtime.sendMessage(
+      { action: "transcribe", url, clientId },
+      (response) => {
+        clearTimeout(timer);
+        pendingButtons.delete(clientId);
+        resetBtn(btn);
+
+        if (chrome.runtime.lastError || response?.status === "error") {
+          showToast("Error: " + (response?.message || chrome.runtime.lastError?.message || "unknown"), true);
+        } else {
+          btn.replaceChildren(checkSvg());
+          btn.style.background = "rgba(76,175,80,.9)";
+          const modelName = response?.model_display || response?.model;
+          const modelSuffix = modelName ? " · " + modelName : "";
+          let msg = "Transcription done ✓";
+          if (response?.summary_path) {
+            msg = "Transcription + summary ✓" + modelSuffix;
+            if (response?.model_fallback && response?.requested_model) {
+              msg += " (requested " + response.requested_model + " unavailable)";
+            }
+            if (response?.html_error) {
+              msg += " · HTML preview failed: " + response.html_error;
+            }
+          } else if (response?.summary_error) {
+            msg = "Transcription ✓ · summary failed: " + response.summary_error;
+          }
+          showToast(msg, Boolean(response?.summary_error || response?.html_error));
+          setTimeout(() => {
+            resetBtn(btn);
+          }, 2000);
+        }
+      },
+    );
+  } catch (e) {
+    clearTimeout(timer);
+    pendingButtons.delete(clientId);
+    resetBtn(btn);
+    showToast("Extension error: " + (e.message || "context invalidated") + " — reload the page", true);
+  }
+}
+
+function makeBtn(url) {
+  const btn = document.createElement("button");
+  btn.className = BTN_CLASS;
+  btn.dataset.url = url;
+  btn.setAttribute("aria-label", "Transcribe");
+  btn.title = "Transcribe";
+  btn.style.cssText =
+    "all:unset;cursor:pointer;display:flex;" +
+    "align-items:center;justify-content:center;" +
+    "width:32px;height:32px;border-radius:50%;" +
+    "background:rgba(0,0,0,.3);" +
+    "transition:transform .2s,background .3s;";
+
+  btn.appendChild(micSvg(24));
+
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    handleClick(btn, url);
+  });
+  return btn;
+}
+
+function showOnHover(btn, container) {
+  btn.style.opacity = "0";
+  btn.style.pointerEvents = "none";
+  btn.style.transition = "opacity .15s,transform .2s,background .3s";
+
+  const setVisible = (visible) => {
+    btn.style.opacity = visible ? "1" : "0";
+    btn.style.pointerEvents = visible ? "auto" : "none";
+  };
+  container.addEventListener("mouseenter", () => setVisible(true));
+  container.addEventListener("mouseleave", () => setVisible(false));
+}
+
+function addToNewUi(overlay) {
+  if (overlay.querySelector("." + BTN_CLASS)) return;
+  const url = getVideoUrl(overlay);
+  if (!url) return;
+
+  overlay.closest("yt-lockup-view-model")
+    ?.querySelector("[data-lockup-thumbnail='1']")
+    ?.remove();
+
+  const wrapper = document.createElement("div");
+  wrapper.className = "ytThumbnailHoverOverlayToggleActionsViewModelButton";
+  const btn = makeBtn(url);
+  wrapper.appendChild(btn);
+  overlay.appendChild(wrapper);
+}
+
+function addToLockup(lockup) {
+  const thumbnail = lockup.querySelector(
+    "a.ytLockupViewModelContentImage, a[href*='watch?v=']",
+  );
+  if (!thumbnail) return;
+
+  const overlay = lockup.querySelector(
+    "yt-thumbnail-hover-overlay-toggle-actions-view-model",
+  );
+  const existing = thumbnail.querySelector("[data-lockup-thumbnail='1']");
+  if (overlay) {
+    existing?.remove();
+    return;
+  }
+  if (existing) return;
+
+  const url = getVideoUrl(thumbnail);
+  if (!url) return;
+
+  const btn = makeBtn(url);
+  btn.dataset.lockupThumbnail = "1";
+  btn.style.position = "absolute";
+  btn.style.top = "8px";
+  btn.style.right = "8px";
+  btn.style.zIndex = "10";
+  thumbnail.style.position = "relative";
+  thumbnail.appendChild(btn);
+  showOnHover(btn, thumbnail);
+}
+
+function addToOldUi(overlaysEl) {
+  if (overlaysEl.querySelector("." + BTN_CLASS)) return;
+  const url = getVideoUrl(overlaysEl);
+  if (!url) return;
+
+  const btn = makeBtn(url);
+  btn.style.position = "absolute";
+  btn.style.bottom = "4px";
+  btn.style.right = "4px";
+  btn.style.zIndex = "10";
+  overlaysEl.style.position = "relative";
+  overlaysEl.appendChild(btn);
+
+  const thumb = overlaysEl.closest("ytd-thumbnail");
+  if (thumb) showOnHover(btn, thumb);
+}
+
+function addToWatchPlayer(player) {
+  const url = getCurrentVideoUrl();
+  if (!url) return;
+
+  const existing = player.querySelector("[data-watch-player='1']");
+  if (existing?.dataset.url === url) return;
+  existing?.remove();
+
+  const btn = makeBtn(url);
+  btn.dataset.watchPlayer = "1";
+  btn.style.position = "absolute";
+  btn.style.top = "16px";
+  btn.style.right = "16px";
+  btn.style.zIndex = "1000";
+  player.style.position = "relative";
+  player.appendChild(btn);
+  showOnHover(btn, player);
+}
+
+function scan() {
+  document.querySelectorAll("yt-lockup-view-model").forEach(addToLockup);
+  document.querySelectorAll("yt-thumbnail-hover-overlay-toggle-actions-view-model").forEach(addToNewUi);
+  document.querySelectorAll("#overlays").forEach(addToOldUi);
+  document.querySelectorAll("#movie_player").forEach(addToWatchPlayer);
+}
+
+const obs = new MutationObserver(() => scan());
+obs.observe(document.body, { childList: true, subtree: true });
+scan();
