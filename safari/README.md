@@ -1,55 +1,55 @@
 # Safari build (Just Transcribe app)
 
-A Safari port of the YouTube Transcribe Chrome extension, packaged as a
-macOS app via `safari-web-extension-converter`.
+## Build and install
 
-## How native messaging works here
-
-Safari does **not** support Chrome-style stdio native-messaging hosts (the
-`com.jk.just_transcribe.json` manifest is Chrome-only). In Safari,
-`browser.runtime.sendNativeMessage` always routes to
-`SafariWebExtensionHandler.swift` inside this app.
-
-That handler is a bridge: it frames the message in Chrome's native-messaging
-wire format (little-endian UInt32 length prefix + JSON) and feeds it to the
-same Python host script the Chrome extension uses
-(`~/work/toolkit/scripts/just-transcribe-host`). One host process per
-request, so parallel transcriptions work the same way as in Chrome. All
-transcription/summary/model logic stays in the Python host — nothing is
-duplicated in Swift.
-
-## Rebuilding after changing the extension
-
-The Safari app embeds its **own copy** of the extension files in
-`Just Transcribe/Just Transcribe Extension/Resources/`. After editing
-`background.js`, `content.js`, `popup.*` or `manifest.json` at the repo
-root, sync and rebuild:
+From the repository root:
 
 ```sh
-./safari/sync-extension.sh
+just safari-build    # sync browser resources; build, embed and sign native code
+just safari-check    # signature/sandbox checks + real sandboxed XPC → Python request
+just safari-install  # build and install /Applications/Just Transcribe.app
+just safari          # build, install and launch the app
 ```
 
-## Installing
+The build uses the existing Developer ID Application signing identity. Xcode
+and its command-line tools must be installed, with access to the signing key.
+Build through these recipes or `./safari/sync-extension.sh`: Xcode alone does
+not embed the native host helper.
 
-1. Build: open `safari/Just Transcribe/Just Transcribe.xcodeproj` in Xcode
-   and run the "Just Transcribe" scheme (or `xcodebuild` — the app lands in
-   DerivedData `Debug/Just Transcribe.app`).
-2. Launch the built `Just Transcribe.app` once (it registers with
-   LaunchServices).
-3. If you're not in a paid Apple Developer signing setup, enable unsigned
-   extensions: Safari → **Develop → Allow Unsigned Extensions** (this needs
-   to be re-done after Safari restarts).
-4. Safari → **Settings → Extensions** → enable **Just Transcribe Extension**.
-   Grant it access to `www.youtube.com` when prompted (or pre-approve in the
-   extension's per-site settings).
+In Safari Settings → Extensions, enable **YouTube Transcribe** and grant access
+to `www.youtube.com`. For a local build, enable **Allow unsigned extensions** in
+Safari Settings → Developer after each Safari restart. To install a notarized build
+that works across restarts, use `just safari-install <notary-profile>` with a
+Keychain profile configured through `xcrun notarytool store-credentials`.
 
-## Differences vs. Chrome build
+## Native messaging
 
-- Native messaging goes through a Swift bridge instead of the Chrome host
-  manifest; messages are routed by app bundle (`com.jk.Just-Transcribe`),
-  not by extension ID.
-- `background.js` detects Safari via user agent and uses
-  `sendNativeMessage` (request/reply, held open for the whole transcription)
-  instead of `connectNative` ports — Safari's supported long-request path.
-- Everything else (content script, popup, queue/parallel behavior, error
-  toasts) is shared code.
+Safari routes `runtime.sendNativeMessage` to `SafariWebExtensionHandler.swift`;
+it does not use Chrome's stdio native-host manifest. macOS requires this app
+extension to have the App Sandbox entitlement; without it PlugInKit rejects
+registration with “plug-ins must be sandboxed”.
+
+The sandboxed handler sends JSON through a private, embedded XPC service
+(`com.jk.Just-Transcribe.NativeHost`). That helper runs outside the extension
+sandbox and invokes the same Python host as Chrome:
+`~/work/toolkit/scripts/just-transcribe-host` using `/usr/local/bin/python3`.
+The helper is bundled under the extension's `Contents/XPCServices`; it has no
+network listener or globally registered Mach service.
+
+The helper starts each transcription in a separate Python process using
+Chrome's UInt32 little-endian length-prefixed JSON protocol. Safari polls the
+helper for the result using short native messages, so a long transcription
+can finish after Safari would expire a single reply. The helper keeps jobs
+parallel and rejects duplicate requests for the same video while it runs.
+Transcription, model selection and summaries stay in the Python host.
+
+`just safari-check` builds a temporary sandboxed client with the actual helper
+and requests `get_model`. This verifies both the sandbox boundary and Python
+host access without starting a transcription. Full video transcription is a
+separate manual check.
+
+## Updating browser code
+
+The Safari bundle contains copies of the root extension resources. After
+changing `background.js`, `content.js`, `popup.*` or `manifest.json`, rebuild
+and reinstall using `just safari-install`.

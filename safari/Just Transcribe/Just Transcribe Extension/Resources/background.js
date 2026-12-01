@@ -4,18 +4,6 @@
 let model = null;
 const FALLBACK_MODEL = "opencode-go/step-5-preview-free";
 
-// Safari has no connectNative-style long-lived ports for this pattern; its
-// supported request/reply path is sendNativeMessage, which routes to the
-// containing app's SafariWebExtensionHandler (the host name is ignored).
-const IS_SAFARI = (() => {
-  try {
-    const ua = navigator.userAgent;
-    return /\bSafari\//.test(ua) && !/\bChrom(e|ium)\b|Edg(e|ium)\//.test(ua);
-  } catch {
-    return false;
-  }
-})();
-
 // Parallel transcription jobs. The native host handles exactly one request
 // per connection, and Chrome spawns one host process per connectNative call,
 // so each job gets its own connection and several transcriptions can run at
@@ -87,26 +75,6 @@ function startJob(job) {
       }
     };
 
-    if (IS_SAFARI) {
-      // One request per sendNativeMessage call; the handler completes the
-      // reply whenever the transcription finishes. Safari ignores the name.
-      chrome.runtime.sendNativeMessage(
-        "com.jk.just_transcribe",
-        { url: job.url, model: current },
-        (response) => {
-          if (chrome.runtime.lastError) {
-            finish({
-              status: "error",
-              message: chrome.runtime.lastError.message,
-            });
-          } else {
-            finish(response);
-          }
-        },
-      );
-      return;
-    }
-
     const port = chrome.runtime.connectNative("com.jk.just_transcribe");
     job.port = port;
 
@@ -153,6 +121,13 @@ function enqueueTranscribe(msg, sender, sendResponse) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // Safari expires long replies. Its content script polls the native job
+  // using short requests that survive background worker restarts.
+  if (msg.action === "safari_start_transcribe" || msg.action === "safari_transcribe_status") {
+    queryHost(msg).then(sendResponse);
+    return true;
+  }
+
   // One-shot native-host queries (model list / get / set) for the popup.
   if (
     msg.action === "list_models" ||

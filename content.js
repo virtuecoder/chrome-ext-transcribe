@@ -1,5 +1,6 @@
 const BTN_CLASS = "jk-yt-transcribe-btn";
 const STATUS_TOAST_ID = "jk-yt-transcribe-toast";
+const IS_SAFARI = /\bVersion\/[\d.]+.*\bSafari\//.test(navigator.userAgent);
 // Long videos transcribed by Whisper on CPU can take well over 30 minutes;
 // keep the client watchdog longer than the native host's transcription limit
 // so the host's specific error (with its override hint) is what the user sees.
@@ -44,12 +45,13 @@ function checkSvg() {
   return s;
 }
 
+function thumbnailLink(el) {
+  return el.closest("a.ytLockupViewModelContentImage, a#thumbnail, a[href*='watch?v=']");
+}
+
 function getVideoUrl(el) {
   try {
-    const anchor =
-      el.closest("a.ytLockupViewModelContentImage") ||
-      el.closest("a#thumbnail") ||
-      el.closest("a[href*='watch?v=']");
+    const anchor = thumbnailLink(el);
     if (!anchor) return null;
     const href = anchor.getAttribute("href");
     if (!href) return null;
@@ -257,6 +259,37 @@ function showWorking(btn) {
   btn.replaceChildren(spinnerEl());
 }
 
+function requestTranscription(url, clientId, finish) {
+  if (!IS_SAFARI) {
+    chrome.runtime.sendMessage({ action: "transcribe", url, clientId }, finish);
+    return;
+  }
+
+  const receive = (response) => {
+    if (chrome.runtime.lastError || response?.status !== "pending") {
+      finish(response);
+      return;
+    }
+
+    const jobId = response.jobId;
+    if (typeof jobId !== "string" || !jobId) {
+      finish({ status: "error", message: "Safari returned no transcription job ID" });
+      return;
+    }
+
+    setTimeout(() => {
+      if (!pendingButtons.has(clientId)) return;
+      try {
+        chrome.runtime.sendMessage({ action: "safari_transcribe_status", jobId }, receive);
+      } catch (error) {
+        finish({ status: "error", message: error.message });
+      }
+    }, 3000);
+  };
+
+  chrome.runtime.sendMessage({ action: "safari_start_transcribe", url }, receive);
+}
+
 function handleClick(btn, url) {
   if (btn.dataset.transcribing) return;
   btn.dataset.transcribing = "1";
@@ -292,39 +325,39 @@ function handleClick(btn, url) {
   pendingButtons.set(clientId, { btn, armTimeout });
 
   try {
-    chrome.runtime.sendMessage(
-      { action: "transcribe", url, clientId },
-      (response) => {
-        clearTimeout(timer);
-        pendingButtons.delete(clientId);
-        resetBtn(btn);
+    requestTranscription(url, clientId, (response) => {
+      const runtimeError = chrome.runtime.lastError;
+      if (!pendingButtons.has(clientId)) return;
+      clearTimeout(timer);
+      pendingButtons.delete(clientId);
+      resetBtn(btn);
 
-        if (chrome.runtime.lastError || response?.status === "error") {
-          showToast("Error: " + (response?.message || chrome.runtime.lastError?.message || "unknown"), true);
-        } else {
-          btn.replaceChildren(checkSvg());
-          btn.style.background = "rgba(76,175,80,.9)";
-          const modelName = response?.model_display || response?.model;
-          const modelSuffix = modelName ? " · " + modelName : "";
-          let msg = "Transcription done ✓";
-          if (response?.summary_path) {
-            msg = "Transcription + summary ✓" + modelSuffix;
-            if (response?.model_fallback && response?.requested_model) {
-              msg += " (requested " + response.requested_model + " unavailable)";
-            }
-            if (response?.html_error) {
-              msg += " · HTML preview failed: " + response.html_error;
-            }
-          } else if (response?.summary_error) {
-            msg = "Transcription ✓ · summary failed: " + response.summary_error;
+      if (runtimeError || response?.status !== "ok") {
+        const message = response?.message || runtimeError?.message || "No transcription result received";
+        showToast("Error: " + message, true);
+      } else {
+        btn.replaceChildren(checkSvg());
+        btn.style.background = "rgba(76,175,80,.9)";
+        const modelName = response?.model_display || response?.model;
+        const modelSuffix = modelName ? " · " + modelName : "";
+        let msg = "Transcription done ✓";
+        if (response?.summary_path) {
+          msg = "Transcription + summary ✓" + modelSuffix;
+          if (response?.model_fallback && response?.requested_model) {
+            msg += " (requested " + response.requested_model + " unavailable)";
           }
-          showToast(msg, Boolean(response?.summary_error || response?.html_error));
-          setTimeout(() => {
-            resetBtn(btn);
-          }, 2000);
+          if (response?.html_error) {
+            msg += " · HTML preview failed: " + response.html_error;
+          }
+        } else if (response?.summary_error) {
+          msg = "Transcription ✓ · summary failed: " + response.summary_error;
         }
-      },
-    );
+        showToast(msg, Boolean(response?.summary_error || response?.html_error));
+        setTimeout(() => {
+          resetBtn(btn);
+        }, 2000);
+      }
+    });
   } catch (e) {
     clearTimeout(timer);
     pendingButtons.delete(clientId);
@@ -357,19 +390,23 @@ function makeBtn(url) {
 }
 
 function showOnHover(btn, container) {
-  btn.style.opacity = "0";
-  btn.style.pointerEvents = "none";
   btn.style.transition = "opacity .15s,transform .2s,background .3s";
 
   const setVisible = (visible) => {
     btn.style.opacity = visible ? "1" : "0";
     btn.style.pointerEvents = visible ? "auto" : "none";
   };
+  setVisible(container.matches(":hover"));
   container.addEventListener("mouseenter", () => setVisible(true));
   container.addEventListener("mouseleave", () => setVisible(false));
 }
 
 function addToNewUi(overlay) {
+  if (IS_SAFARI) {
+    const thumbnail = thumbnailLink(overlay);
+    if (thumbnail) addToThumbnail(thumbnail);
+    return;
+  }
   if (overlay.querySelector("." + BTN_CLASS)) return;
   const url = getVideoUrl(overlay);
   if (!url) return;
@@ -391,25 +428,26 @@ function addToLockup(lockup) {
   );
   if (!thumbnail) return;
 
-  const overlay = lockup.querySelector(
-    "yt-thumbnail-hover-overlay-toggle-actions-view-model",
-  );
-  const existing = thumbnail.querySelector("[data-lockup-thumbnail='1']");
-  if (overlay) {
-    existing?.remove();
+  if (!IS_SAFARI && lockup.querySelector("yt-thumbnail-hover-overlay-toggle-actions-view-model")) {
+    thumbnail.querySelector("[data-lockup-thumbnail='1']")?.remove();
     return;
   }
-  if (existing) return;
+  addToThumbnail(thumbnail);
+}
 
+function addToThumbnail(thumbnail) {
+  if (thumbnail.querySelector("[data-lockup-thumbnail='1']")) return;
   const url = getVideoUrl(thumbnail);
   if (!url) return;
 
   const btn = makeBtn(url);
   btn.dataset.lockupThumbnail = "1";
   btn.style.position = "absolute";
-  btn.style.top = "8px";
+  // Safari's preview can replace its action stack or render it in shadow DOM.
+  // Keep the mic on the thumbnail itself, below the mute and caption toggles.
+  btn.style.top = IS_SAFARI ? "min(96px, max(0px, calc(100% - 36px)))" : "8px";
   btn.style.right = "8px";
-  btn.style.zIndex = "10";
+  btn.style.zIndex = IS_SAFARI ? "100" : "10";
   thumbnail.style.position = "relative";
   thumbnail.appendChild(btn);
   showOnHover(btn, thumbnail);
