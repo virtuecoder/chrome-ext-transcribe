@@ -290,8 +290,36 @@ function requestTranscription(url, clientId, finish) {
   chrome.runtime.sendMessage({ action: "safari_start_transcribe", url }, receive);
 }
 
-function handleClick(btn, url) {
+// A button outlives the YouTube renderer it was added to: the feed reuses a
+// thumbnail/lockup for a different video, and SPA navigation updates anchors in
+// place. The URL captured when the button was created can therefore point at
+// the previous video, which made the background reject a click on a new video
+// as a duplicate of the job already running. Resolve it from the live DOM.
+function currentUrlFor(btn) {
+  if (btn.dataset.watchPlayer === "1") return getCurrentVideoUrl();
+  return getVideoUrl(btn);
+}
+
+// Keep the cached URL in sync with the card the button is currently on. Drop
+// buttons whose slot no longer holds a watchable video.
+function syncButtonUrl(btn) {
+  const url = currentUrlFor(btn);
+  if (!url) {
+    btn.remove();
+    return false;
+  }
+  btn.dataset.url = url;
+  return true;
+}
+
+function handleClick(btn, fallbackUrl) {
   if (btn.dataset.transcribing) return;
+  const url = currentUrlFor(btn) || fallbackUrl || btn.dataset.url;
+  if (!url) {
+    showToast("Could not find this video's URL — reload the page", true);
+    return;
+  }
+  btn.dataset.url = url;
   btn.dataset.transcribing = "1";
   btn.style.transform = "scale(0.9)";
   showWorking(btn);
@@ -407,7 +435,10 @@ function addToNewUi(overlay) {
     if (thumbnail) addToThumbnail(thumbnail);
     return;
   }
-  if (overlay.querySelector("." + BTN_CLASS)) return;
+  if (overlay.querySelector("." + BTN_CLASS)) {
+    syncButtonUrl(overlay.querySelector("." + BTN_CLASS));
+    return;
+  }
   const url = getVideoUrl(overlay);
   if (!url) return;
 
@@ -436,7 +467,11 @@ function addToLockup(lockup) {
 }
 
 function addToThumbnail(thumbnail) {
-  if (thumbnail.querySelector("[data-lockup-thumbnail='1']")) return;
+  const existing = thumbnail.querySelector("[data-lockup-thumbnail='1']");
+  if (existing) {
+    syncButtonUrl(existing);
+    return;
+  }
   const url = getVideoUrl(thumbnail);
   if (!url) return;
 
@@ -454,7 +489,11 @@ function addToThumbnail(thumbnail) {
 }
 
 function addToOldUi(overlaysEl) {
-  if (overlaysEl.querySelector("." + BTN_CLASS)) return;
+  const existing = overlaysEl.querySelector("." + BTN_CLASS);
+  if (existing) {
+    syncButtonUrl(existing);
+    return;
+  }
   const url = getVideoUrl(overlaysEl);
   if (!url) return;
 
@@ -490,6 +529,9 @@ function addToWatchPlayer(player) {
 }
 
 function scan() {
+  // Refresh before adding: a recycled card keeps its old button, so its
+  // cached URL must follow the anchor YouTube currently points it at.
+  document.querySelectorAll("." + BTN_CLASS).forEach(syncButtonUrl);
   document.querySelectorAll("yt-lockup-view-model").forEach(addToLockup);
   document.querySelectorAll("yt-thumbnail-hover-overlay-toggle-actions-view-model").forEach(addToNewUi);
   document.querySelectorAll("#overlays").forEach(addToOldUi);
@@ -497,5 +539,12 @@ function scan() {
 }
 
 const obs = new MutationObserver(() => scan());
-obs.observe(document.body, { childList: true, subtree: true });
+// href changes in place are how YouTube recycles cards; childList alone misses
+// them, leaving the button pointing at the previous video.
+obs.observe(document.body, {
+  childList: true,
+  subtree: true,
+  attributes: true,
+  attributeFilter: ["href"],
+});
 scan();

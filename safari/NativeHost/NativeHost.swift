@@ -13,8 +13,12 @@ final class NativeHost: NSObject, NativeHostProtocol {
         var result: Data?
     }
 
-    private let jobsLock = NSLock()
-    private var jobs: [String: Job] = [:]
+    // Safari creates a new XPC connection (and therefore a new NativeHost)
+    // for every sendNativeMessage, so the job started by one request is only
+    // visible to the later status polls if the registry is shared. The XPC
+    // service itself is a single process (ServiceType = Application).
+    private static let jobsLock = NSLock()
+    private static var jobs: [String: Job] = [:]
 
     func request(_ data: Data, withReply reply: @escaping (Data) -> Void) {
         guard let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -39,11 +43,11 @@ final class NativeHost: NSObject, NativeHostProtocol {
         }
 
         let id = UUID().uuidString
-        let started = jobsLock.withLock {
-            guard !jobs.values.contains(where: { $0.url == url && $0.result == nil }) else {
+        let started = Self.jobsLock.withLock {
+            guard !Self.jobs.values.contains(where: { $0.url == url && $0.result == nil }) else {
                 return false
             }
-            jobs[id] = Job(url: url)
+            Self.jobs[id] = Job(url: url)
             return true
         }
         guard started else {
@@ -55,9 +59,9 @@ final class NativeHost: NSObject, NativeHostProtocol {
         xpc_transaction_begin()
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let result = encode(runHost(with: ["url": url]))
-            jobsLock.withLock { jobs[id]?.result = result }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 300) { [self] in
-                _ = jobsLock.withLock { jobs.removeValue(forKey: id) }
+            Self.jobsLock.withLock { Self.jobs[id]?.result = result }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 300) {
+                _ = Self.jobsLock.withLock { Self.jobs.removeValue(forKey: id) }
                 xpc_transaction_end()
             }
         }
@@ -65,7 +69,7 @@ final class NativeHost: NSObject, NativeHostProtocol {
     }
 
     private func transcriptionStatus(id: String?) -> Data {
-        guard let id, let job = jobsLock.withLock({ jobs[id] }) else {
+        guard let id, let job = Self.jobsLock.withLock({ Self.jobs[id] }) else {
             return encode(["status": "error", "message": "Transcription job is no longer available"])
         }
         return job.result ?? encode(["status": "pending", "jobId": id])
