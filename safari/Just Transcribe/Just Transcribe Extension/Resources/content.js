@@ -64,7 +64,9 @@ function getVideoUrl(el) {
 function getCurrentVideoUrl() {
   try {
     const url = new URL(location.href);
-    const videoId = url.pathname === "/watch" && url.searchParams.get("v");
+    const videoId = url.pathname === "/watch"
+      ? url.searchParams.get("v")
+      : url.pathname.match(/^\/live\/([\w-]{11})\/?$/)?.[1];
     return videoId ? "https://www.youtube.com/watch?v=" + videoId : null;
   } catch { return null; }
 }
