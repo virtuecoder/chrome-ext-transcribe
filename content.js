@@ -1,5 +1,13 @@
 const BTN_CLASS = "jk-yt-transcribe-btn";
 const STATUS_TOAST_ID = "jk-yt-transcribe-toast";
+// Shorts cards link to /shorts/<id>; the anchor is aria-hidden and the card
+// itself is the positioned box we attach the mic to.
+const SHORTS_ANCHOR_SELECTOR =
+  "a.reel-item-endpoint[href*='/shorts/'], a#thumbnail[href*='/shorts/']";
+const SHORTS_CARD_SELECTOR =
+  "ytd-rich-item-renderer, ytd-video-renderer, ytd-reel-item-renderer, " +
+  "ytm-shorts-lockup-view-model-v2, ytm-shorts-lockup-view-model, " +
+  "ytd-grid-video-renderer, ytd-compact-video-renderer";
 const IS_SAFARI = /\bVersion\/[\d.]+.*\bSafari\//.test(navigator.userAgent);
 // Long videos transcribed by Whisper on CPU can take well over 30 minutes;
 // keep the client watchdog longer than the native host's transcription limit
@@ -46,7 +54,10 @@ function checkSvg() {
 }
 
 function thumbnailLink(el) {
-  return el.closest("a.ytLockupViewModelContentImage, a#thumbnail, a[href*='watch?v=']");
+  return el.closest(
+    "a.ytLockupViewModelContentImage, a#thumbnail, a[href*='watch?v='], " +
+    "a.reel-item-endpoint[href*='/shorts/']",
+  );
 }
 
 function getVideoUrl(el) {
@@ -56,7 +67,9 @@ function getVideoUrl(el) {
     const href = anchor.getAttribute("href");
     if (!href) return null;
     const url = new URL(href, location.origin);
-    const videoId = url.pathname === "/watch" && url.searchParams.get("v");
+    const videoId = url.pathname === "/watch"
+      ? url.searchParams.get("v")
+      : url.pathname.match(/^\/(?:shorts|live)\/([\w-]{11})\/?$/)?.[1];
     return videoId ? "https://www.youtube.com/watch?v=" + videoId : null;
   } catch { return null; }
 }
@@ -66,7 +79,7 @@ function getCurrentVideoUrl() {
     const url = new URL(location.href);
     const videoId = url.pathname === "/watch"
       ? url.searchParams.get("v")
-      : url.pathname.match(/^\/live\/([\w-]{11})\/?$/)?.[1];
+      : url.pathname.match(/^\/(?:live|shorts)\/([\w-]{11})\/?$/)?.[1];
     return videoId ? "https://www.youtube.com/watch?v=" + videoId : null;
   } catch { return null; }
 }
@@ -298,7 +311,14 @@ function requestTranscription(url, clientId, finish) {
 // the previous video, which made the background reject a click on a new video
 // as a duplicate of the job already running. Resolve it from the live DOM.
 function currentUrlFor(btn) {
-  if (btn.dataset.watchPlayer === "1") return getCurrentVideoUrl();
+  if (btn.dataset.watchPlayer === "1" || btn.dataset.shortsPlayer === "1") {
+    return getCurrentVideoUrl();
+  }
+  if (btn.dataset.shortsThumbnail === "1") {
+    const card = btn.closest(SHORTS_CARD_SELECTOR);
+    const anchor = card?.querySelector(SHORTS_ANCHOR_SELECTOR);
+    return anchor ? getVideoUrl(anchor) : null;
+  }
   return getVideoUrl(btn);
 }
 
@@ -419,16 +439,27 @@ function makeBtn(url) {
   return btn;
 }
 
+// YouTube's #movie_player is a custom element that replaces addEventListener
+// with its internal player API, so DOM listeners attached to it never fire.
+// Walk up to the nearest element with the native implementation.
+function nativeListenerHost(el) {
+  while (el && el.addEventListener !== EventTarget.prototype.addEventListener) {
+    el = el.parentElement;
+  }
+  return el || document.body;
+}
+
 function showOnHover(btn, container) {
+  const host = nativeListenerHost(container);
   btn.style.transition = "opacity .15s,transform .2s,background .3s";
 
   const setVisible = (visible) => {
     btn.style.opacity = visible ? "1" : "0";
     btn.style.pointerEvents = visible ? "auto" : "none";
   };
-  setVisible(container.matches(":hover"));
-  container.addEventListener("mouseenter", () => setVisible(true));
-  container.addEventListener("mouseleave", () => setVisible(false));
+  setVisible(host.matches(":hover"));
+  host.addEventListener("mouseenter", () => setVisible(true));
+  host.addEventListener("mouseleave", () => setVisible(false));
 }
 
 function addToNewUi(overlay) {
@@ -511,6 +542,75 @@ function addToOldUi(overlaysEl) {
   if (thumb) showOnHover(btn, thumb);
 }
 
+// Shorts shelves (home, channel, history) render a vertical card whose
+// /shorts/<id> endpoint sets aria-hidden, so attach the mic to the card
+// itself. The card is positioned and starts at the thumbnail's top-left, so
+// the button lands on the preview while the URL is still resolved per card.
+function addToShortsThumbnail(anchor) {
+  const card = anchor.closest(SHORTS_CARD_SELECTOR) || anchor;
+  const existing = card.querySelector("[data-shorts-thumbnail='1']");
+  if (existing) {
+    syncButtonUrl(existing);
+    return;
+  }
+  const url = getVideoUrl(anchor);
+  if (!url) return;
+
+  const btn = makeBtn(url);
+  btn.dataset.shortsThumbnail = "1";
+  btn.style.position = "absolute";
+  btn.style.top = "8px";
+  btn.style.right = "8px";
+  btn.style.zIndex = "10";
+  if (getComputedStyle(card).position === "static") {
+    card.style.position = "relative";
+  }
+  card.appendChild(btn);
+  showOnHover(btn, card);
+}
+
+// The Shorts player reuses ytd-reel-video-renderer for each short and exposes
+// a top control row. Joining its right-controls keeps the mic aligned with
+// YouTube's own mute/menu/fullscreen buttons instead of floating over video.
+function addToShortsPlayer(reel) {
+  const controls = reel.querySelector("ytd-shorts-player-controls #right-controls");
+  if (!controls) return;
+
+  const existing = controls.querySelector("[data-shorts-player='1']");
+  if (existing) {
+    syncButtonUrl(existing);
+    return;
+  }
+  const url = getCurrentVideoUrl();
+  if (!url) return;
+
+  const btn = makeBtn(url);
+  btn.dataset.shortsPlayer = "1";
+  btn.style.alignSelf = "center";
+  controls.insertBefore(btn, controls.firstChild);
+}
+
+// Shorts pages and the miniplayer keep an inactive #movie_player with no
+// layout box. Adding a button there leaves a dead mic in the DOM, so wait for
+// the player to be laid out instead. A ResizeObserver covers the case where
+// the player is sized without any DOM mutation (scan would never re-run).
+const sizedWatchPlayers = new WeakSet();
+
+function addToWatchPlayerWhenSized(player) {
+  if (player.getBoundingClientRect().width > 0) {
+    addToWatchPlayer(player);
+    return;
+  }
+  if (sizedWatchPlayers.has(player) || typeof ResizeObserver !== "function") return;
+  sizedWatchPlayers.add(player);
+  const observer = new ResizeObserver(() => {
+    if (player.getBoundingClientRect().width === 0) return;
+    observer.disconnect();
+    addToWatchPlayer(player);
+  });
+  observer.observe(player);
+}
+
 function addToWatchPlayer(player) {
   const url = getCurrentVideoUrl();
   if (!url) return;
@@ -537,7 +637,9 @@ function scan() {
   document.querySelectorAll("yt-lockup-view-model").forEach(addToLockup);
   document.querySelectorAll("yt-thumbnail-hover-overlay-toggle-actions-view-model").forEach(addToNewUi);
   document.querySelectorAll("#overlays").forEach(addToOldUi);
-  document.querySelectorAll("#movie_player").forEach(addToWatchPlayer);
+  document.querySelectorAll(SHORTS_ANCHOR_SELECTOR).forEach(addToShortsThumbnail);
+  document.querySelectorAll("ytd-reel-video-renderer").forEach(addToShortsPlayer);
+  document.querySelectorAll("#movie_player").forEach(addToWatchPlayerWhenSized);
 }
 
 const obs = new MutationObserver(() => scan());
