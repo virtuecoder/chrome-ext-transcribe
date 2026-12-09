@@ -647,35 +647,99 @@ function addToShortsThumbnail(anchor) {
   mountShortsBtn(btn, cell, host);
 }
 
-// The Shorts player reuses the reel element per short. Keep the mic as a
-// permanent overlay rather than inside YouTube's auto-hiding top control row,
-// which made it vanish whenever the controls hid. Pin it just below that row
-// on the left: the right side holds the like/comment/share action bar, so a
-// right-aligned overlay would sit on top of it on layouts that overlay the bar.
-function placeShortsPlayerBtn(btn, host) {
+// The Shorts player stacks its actions (like, comment, share, remix) in a
+// right-hand column. Joining that column puts the mic where the other buttons
+// are, and lets YouTube's own layout keep it in place. Prepend, not append:
+// the column is bottom-anchored, so a leading child extends it upward and the
+// mic lands directly above the like button.
+const SHORTS_ACTION_BAR_SELECTOR =
+  "reel-action-bar-view-model, [class*='ReelActionBarViewModel']";
+
+function shortsActionBar(reel) {
+  return (
+    reel.querySelector(SHORTS_ACTION_BAR_SELECTOR) ||
+    reel.parentElement?.querySelector(SHORTS_ACTION_BAR_SELECTOR) ||
+    null
+  );
+}
+
+// Shorts keeps every swiped short mounted in a vertical sequence, so the only
+// reel that should carry a mic is the one currently on screen.
+function shortsReelOnScreen(el) {
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.bottom > 0 && r.top < innerHeight;
+}
+
+// Resize only when the mic changes mode, so a re-scan never wipes the
+// in-progress spinner or check mark out of the button.
+function setShortsPlayerSize(btn, mode) {
+  if (btn.dataset.shortsMode === mode) return;
+  btn.dataset.shortsMode = mode;
+  if (mode === "bar") {
+    btn.style.width = "40px";
+    btn.style.height = "40px";
+    btn.style.margin = "8px 0";
+    btn.style.alignSelf = "center";
+    btn.replaceChildren(micSvg(20));
+  } else {
+    btn.style.width = "";
+    btn.style.height = "";
+    btn.style.margin = "";
+    btn.style.alignSelf = "";
+    btn.replaceChildren(micSvg(24));
+  }
+}
+
+function placeShortsPlayerBtn(btn, reel) {
+  const bar = shortsActionBar(reel);
+  if (bar) {
+    setShortsPlayerSize(btn, "bar");
+    btn.style.position = "";
+    btn.style.top = "";
+    btn.style.left = "";
+    btn.style.right = "";
+    btn.style.zIndex = "";
+    if (btn.parentElement !== bar) bar.insertBefore(btn, bar.firstChild);
+    return;
+  }
+
+  // Layout without an action-bar column: a permanent overlay at the top right
+  // of the reel, below YouTube's auto-hiding control row.
+  setShortsPlayerSize(btn, "overlay");
+  const host = reel.querySelector("#player-container") || reel;
   btn.style.position = "absolute";
   btn.style.top = "72px";
-  btn.style.left = "12px";
-  btn.style.right = "";
+  btn.style.right = "12px";
+  btn.style.left = "";
   btn.style.zIndex = "1000";
   if (getComputedStyle(host).position === "static") host.style.position = "relative";
   if (btn.parentElement !== host) host.appendChild(btn);
 }
 
-function addToShortsPlayer(reel) {
-  const host = reel.querySelector("#player-container") || reel;
-  const existing = reel.querySelector("[data-shorts-player='1']");
-  if (existing) {
-    syncButtonUrl(existing);
-    placeShortsPlayerBtn(existing, host);
-    return;
-  }
-  const url = getCurrentVideoUrl();
-  if (!url) return;
+// The mic travels with the reel it was added to. Once that reel is swiped
+// away, drop the mic so a session never accumulates hidden buttons.
+function pruneShortsPlayerBtns() {
+  document.querySelectorAll("[data-shorts-player='1']").forEach((btn) => {
+    if (!shortsReelOnScreen(btn)) btn.remove();
+  });
+}
 
-  const btn = makeBtn(url);
-  btn.dataset.shortsPlayer = "1";
-  placeShortsPlayerBtn(btn, host);
+function addToShortsPlayer(reel) {
+  if (!shortsReelOnScreen(reel)) return;
+
+  const bar = shortsActionBar(reel);
+  let btn =
+    reel.querySelector("[data-shorts-player='1']") ||
+    bar?.querySelector("[data-shorts-player='1']");
+  if (btn) {
+    syncButtonUrl(btn);
+  } else {
+    const url = getCurrentVideoUrl();
+    if (!url) return;
+    btn = makeBtn(url);
+    btn.dataset.shortsPlayer = "1";
+  }
+  placeShortsPlayerBtn(btn, reel);
 }
 
 // Shorts pages and the miniplayer keep an inactive #movie_player with no
@@ -726,6 +790,7 @@ function scan() {
   document.querySelectorAll("yt-thumbnail-hover-overlay-toggle-actions-view-model").forEach(addToNewUi);
   document.querySelectorAll("#overlays").forEach(addToOldUi);
   document.querySelectorAll(SHORTS_ANCHOR_SELECTOR).forEach(addToShortsThumbnail);
+  pruneShortsPlayerBtns();
   document.querySelectorAll(SHORTS_REEL_SELECTOR).forEach(addToShortsPlayer);
   document.querySelectorAll("#movie_player").forEach(addToWatchPlayerWhenSized);
 }
