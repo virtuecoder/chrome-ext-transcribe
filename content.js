@@ -311,7 +311,11 @@ function requestTranscription(url, clientId, finish) {
 // the previous video, which made the background reject a click on a new video
 // as a duplicate of the job already running. Resolve it from the live DOM.
 function currentUrlFor(btn) {
-  if (btn.dataset.watchPlayer === "1" || btn.dataset.shortsPlayer === "1") {
+  if (
+    btn.dataset.watchPlayer === "1" ||
+    btn.dataset.shortsPlayer === "1" ||
+    btn.dataset.shortsOverlay === "1"
+  ) {
     return getCurrentVideoUrl();
   }
   if (btn.dataset.shortsThumbnail === "1") {
@@ -670,76 +674,88 @@ function shortsReelOnScreen(el) {
   return r.width > 0 && r.bottom > 0 && r.top < innerHeight;
 }
 
-// Resize only when the mic changes mode, so a re-scan never wipes the
-// in-progress spinner or check mark out of the button.
-function setShortsPlayerSize(btn, mode) {
-  if (btn.dataset.shortsMode === mode) return;
-  btn.dataset.shortsMode = mode;
-  if (mode === "bar") {
-    btn.style.width = "40px";
-    btn.style.height = "40px";
-    btn.style.margin = "8px 0";
-    btn.style.alignSelf = "center";
-    btn.replaceChildren(micSvg(20));
-  } else {
-    btn.style.width = "";
-    btn.style.height = "";
-    btn.style.margin = "";
-    btn.style.alignSelf = "";
-    btn.replaceChildren(micSvg(24));
-  }
+// Two mics ride on the playing short: one in YouTube's action column, next to
+// the like/comment/share buttons, and one overlaid on the video itself, below
+// the auto-hiding top control row. Both stay visible without any hover.
+function styleShortsBarBtn(btn) {
+  if (btn.dataset.shortsMode === "bar") return;
+  btn.dataset.shortsMode = "bar";
+  btn.style.width = "40px";
+  btn.style.height = "40px";
+  btn.style.margin = "8px 0";
+  btn.style.alignSelf = "center";
+  btn.style.position = "";
+  btn.style.top = "";
+  btn.style.left = "";
+  btn.style.right = "";
+  btn.style.zIndex = "";
+  btn.replaceChildren(micSvg(20));
 }
 
-function placeShortsPlayerBtn(btn, reel) {
-  const bar = shortsActionBar(reel);
-  if (bar) {
-    setShortsPlayerSize(btn, "bar");
-    btn.style.position = "";
-    btn.style.top = "";
-    btn.style.left = "";
-    btn.style.right = "";
-    btn.style.zIndex = "";
-    if (btn.parentElement !== bar) bar.insertBefore(btn, bar.firstChild);
-    return;
-  }
+function styleShortsOverlayBtn(btn) {
+  if (btn.dataset.shortsMode === "overlay") return;
+  btn.dataset.shortsMode = "overlay";
+  btn.style.width = "32px";
+  btn.style.height = "32px";
+  btn.style.margin = "";
+  btn.style.alignSelf = "";
+  btn.replaceChildren(micSvg(24));
+}
 
-  // Layout without an action-bar column: a permanent overlay at the top right
-  // of the reel, below YouTube's auto-hiding control row.
-  setShortsPlayerSize(btn, "overlay");
+function addShortsBarBtn(reel, url) {
+  const bar = shortsActionBar(reel);
+  if (!bar) return;
+  let btn =
+    bar.querySelector("[data-shorts-player='1']") ||
+    reel.querySelector("[data-shorts-player='1']");
+  if (btn) {
+    syncButtonUrl(btn);
+  } else {
+    btn = makeBtn(url);
+    btn.dataset.shortsPlayer = "1";
+  }
+  styleShortsBarBtn(btn);
+  if (btn.parentElement !== bar) bar.insertBefore(btn, bar.firstChild);
+}
+
+function addShortsOverlayBtn(reel, url) {
   const host = reel.querySelector("#player-container") || reel;
+  let btn =
+    host.querySelector("[data-shorts-overlay='1']") ||
+    reel.querySelector("[data-shorts-overlay='1']");
+  if (btn) {
+    syncButtonUrl(btn);
+  } else {
+    btn = makeBtn(url);
+    btn.dataset.shortsOverlay = "1";
+  }
+  styleShortsOverlayBtn(btn);
   btn.style.position = "absolute";
   btn.style.top = "72px";
   btn.style.right = "12px";
   btn.style.left = "";
   btn.style.zIndex = "1000";
+  btn.style.opacity = "1";
+  btn.style.pointerEvents = "auto";
   if (getComputedStyle(host).position === "static") host.style.position = "relative";
   if (btn.parentElement !== host) host.appendChild(btn);
 }
 
-// The mic travels with the reel it was added to. Once that reel is swiped
-// away, drop the mic so a session never accumulates hidden buttons.
+// The mics travel with the reel they were added to. Once that reel is swiped
+// away, drop them so a session never accumulates hidden buttons.
 function pruneShortsPlayerBtns() {
-  document.querySelectorAll("[data-shorts-player='1']").forEach((btn) => {
+  const selector = "[data-shorts-player='1'], [data-shorts-overlay='1']";
+  document.querySelectorAll(selector).forEach((btn) => {
     if (!shortsReelOnScreen(btn)) btn.remove();
   });
 }
 
 function addToShortsPlayer(reel) {
   if (!shortsReelOnScreen(reel)) return;
-
-  const bar = shortsActionBar(reel);
-  let btn =
-    reel.querySelector("[data-shorts-player='1']") ||
-    bar?.querySelector("[data-shorts-player='1']");
-  if (btn) {
-    syncButtonUrl(btn);
-  } else {
-    const url = getCurrentVideoUrl();
-    if (!url) return;
-    btn = makeBtn(url);
-    btn.dataset.shortsPlayer = "1";
-  }
-  placeShortsPlayerBtn(btn, reel);
+  const url = getCurrentVideoUrl();
+  if (!url) return;
+  addShortsBarBtn(reel, url);
+  addShortsOverlayBtn(reel, url);
 }
 
 // Shorts pages and the miniplayer keep an inactive #movie_player with no
