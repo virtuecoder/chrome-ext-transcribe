@@ -444,6 +444,7 @@ function makeBtn(url) {
 // that vanishes as soon as the pointer leaves the thumbnail.
 function makeInlineBtn(url) {
   const btn = makeBtn(url);
+  btn.style.display = "inline-flex";
   btn.style.width = "24px";
   btn.style.height = "24px";
   btn.style.flex = "0 0 auto";
@@ -556,17 +557,45 @@ function addToOldUi(overlaysEl) {
   if (thumb) showOnHover(btn, thumb);
 }
 
-// The card row that shows the view count, if this card has one.
-function shortsMetaHost(card) {
-  return card.querySelector(
-    ".shortsLockupViewModelHostOutsideMetadataSubhead, #metadata-line, " +
-    ".inline-metadata-wrapper",
-  );
+// YouTube renamed the Shorts reel element (ytd-reel-video-renderer became a
+// -cow custom element), so match both spellings.
+const SHORTS_REEL_SELECTOR =
+  "ytd-reel-video-renderer, ytd-reel-video-renderer-cow";
+
+const SHORTS_META_SELECTOR =
+  ".shortsLockupViewModelHostOutsideMetadataSubhead, " +
+  "[class*='shortsLockupViewModelHostMetadataSubhead'], " +
+  "#metadata-line, .inline-metadata-wrapper";
+
+// The card row that shows the view count, if this card has one. Safari and
+// older layouts do not always use the same wrapper, so fall back to the small
+// leaf whose text is a view count.
+function shortsMetaHost(root) {
+  const known = root.querySelector(SHORTS_META_SELECTOR);
+  if (known) return known;
+  for (const el of root.querySelectorAll("span, div, yt-formatted-string")) {
+    if (el.children.length) continue;
+    const text = el.textContent.trim();
+    if (text && text.length <= 30 && /\bviews?\b|\bwatching\b/i.test(text)) {
+      return el.parentElement || el;
+    }
+  }
+  return null;
+}
+
+// The metadata is usually inside the Shorts lockup, but some layouts keep it
+// on the enclosing grid cell. Prefer whichever cell actually owns a views row.
+function shortsCellFor(anchor, card) {
+  const cell = anchor.closest(
+    "ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, " +
+    "ytd-reel-item-renderer, ytd-compact-video-renderer",
+  ) || card;
+  return { cell, host: shortsMetaHost(cell) || shortsMetaHost(card) };
 }
 
 function mountShortsBtn(btn, card, metaHost) {
   if (metaHost) {
-    if (metaHost.classList.contains("shortsLockupViewModelHostOutsideMetadataSubhead")) {
+    if (metaHost.matches("[class*='MetadataSubhead']")) {
       // Put the views text and the mic on one line. Drop aria-hidden so the
       // mic (and the view count) stay reachable, since only the title link
       // needs to be the single accessible entry for the card.
@@ -604,6 +633,7 @@ function mountShortsBtn(btn, card, metaHost) {
 // hover-only overlay over the thumbnail.
 function addToShortsThumbnail(anchor) {
   const card = anchor.closest(SHORTS_CARD_SELECTOR) || anchor;
+  const { cell, host } = shortsCellFor(anchor, card);
   let btn = card.querySelector("[data-shorts-thumbnail='1']");
 
   if (btn) {
@@ -614,19 +644,30 @@ function addToShortsThumbnail(anchor) {
     btn = makeInlineBtn(url);
     btn.dataset.shortsThumbnail = "1";
   }
-  mountShortsBtn(btn, card, shortsMetaHost(card));
+  mountShortsBtn(btn, cell, host);
 }
 
-// The Shorts player reuses ytd-reel-video-renderer for each short and exposes
-// a top control row. Joining its right-controls keeps the mic aligned with
-// YouTube's own mute/menu/fullscreen buttons instead of floating over video.
-function addToShortsPlayer(reel) {
-  const controls = reel.querySelector("ytd-shorts-player-controls #right-controls");
-  if (!controls) return;
+// The Shorts player reuses the reel element per short. Keep the mic as a
+// permanent overlay rather than inside YouTube's auto-hiding top control row,
+// which made it vanish whenever the controls hid. Pin it just below that row
+// on the left: the right side holds the like/comment/share action bar, so a
+// right-aligned overlay would sit on top of it on layouts that overlay the bar.
+function placeShortsPlayerBtn(btn, host) {
+  btn.style.position = "absolute";
+  btn.style.top = "72px";
+  btn.style.left = "12px";
+  btn.style.right = "";
+  btn.style.zIndex = "1000";
+  if (getComputedStyle(host).position === "static") host.style.position = "relative";
+  if (btn.parentElement !== host) host.appendChild(btn);
+}
 
-  const existing = controls.querySelector("[data-shorts-player='1']");
+function addToShortsPlayer(reel) {
+  const host = reel.querySelector("#player-container") || reel;
+  const existing = reel.querySelector("[data-shorts-player='1']");
   if (existing) {
     syncButtonUrl(existing);
+    placeShortsPlayerBtn(existing, host);
     return;
   }
   const url = getCurrentVideoUrl();
@@ -634,8 +675,7 @@ function addToShortsPlayer(reel) {
 
   const btn = makeBtn(url);
   btn.dataset.shortsPlayer = "1";
-  btn.style.alignSelf = "center";
-  controls.insertBefore(btn, controls.firstChild);
+  placeShortsPlayerBtn(btn, host);
 }
 
 // Shorts pages and the miniplayer keep an inactive #movie_player with no
@@ -686,7 +726,7 @@ function scan() {
   document.querySelectorAll("yt-thumbnail-hover-overlay-toggle-actions-view-model").forEach(addToNewUi);
   document.querySelectorAll("#overlays").forEach(addToOldUi);
   document.querySelectorAll(SHORTS_ANCHOR_SELECTOR).forEach(addToShortsThumbnail);
-  document.querySelectorAll("ytd-reel-video-renderer").forEach(addToShortsPlayer);
+  document.querySelectorAll(SHORTS_REEL_SELECTOR).forEach(addToShortsPlayer);
   document.querySelectorAll("#movie_player").forEach(addToWatchPlayerWhenSized);
 }
 
