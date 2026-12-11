@@ -91,7 +91,7 @@ function startJob(job) {
       }
     });
 
-    port.postMessage({ url: job.url, model: current });
+    port.postMessage({ url: job.url, model: current, browser: job.browser });
   });
 }
 
@@ -110,6 +110,7 @@ function enqueueTranscribe(msg, sender, sendResponse) {
     id: "job-" + ++jobSeq,
     url,
     clientId: typeof msg.clientId === "string" ? msg.clientId : null,
+    browser: msg.browser === "safari" ? "safari" : "chrome",
     tabId: sender?.tab?.id ?? null,
     respond: sendResponse,
     settled: false,

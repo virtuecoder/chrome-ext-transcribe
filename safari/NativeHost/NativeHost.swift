@@ -27,7 +27,10 @@ final class NativeHost: NSObject, NativeHostProtocol {
         }
         switch message["action"] as? String {
         case "safari_start_transcribe":
-            reply(startTranscription(url: message["url"] as? String))
+            reply(startTranscription(
+                url: message["url"] as? String,
+                browser: message["browser"] as? String
+            ))
         case "safari_transcribe_status":
             reply(transcriptionStatus(id: message["jobId"] as? String))
         default:
@@ -37,7 +40,7 @@ final class NativeHost: NSObject, NativeHostProtocol {
         }
     }
 
-    private func startTranscription(url: String?) -> Data {
+    private func startTranscription(url: String?, browser: String?) -> Data {
         guard let url, !url.isEmpty else {
             return encode(["status": "error", "message": "Missing video URL"])
         }
@@ -58,7 +61,7 @@ final class NativeHost: NSObject, NativeHostProtocol {
         // result briefly in case Safari delays a poll in a background tab.
         xpc_transaction_begin()
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let result = encode(runHost(with: ["url": url]))
+            let result = encode(runHost(with: ["url": url, "browser": browser ?? "safari"]))
             Self.jobsLock.withLock { Self.jobs[id]?.result = result }
             DispatchQueue.global().asyncAfter(deadline: .now() + 300) {
                 _ = Self.jobsLock.withLock { Self.jobs.removeValue(forKey: id) }

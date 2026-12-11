@@ -1,13 +1,24 @@
 const BTN_CLASS = "jk-yt-transcribe-btn";
 const STATUS_TOAST_ID = "jk-yt-transcribe-toast";
-// Shorts cards link to /shorts/<id>; the anchor is aria-hidden, so the mic is
-// anchored from the card (and mounted inline in its metadata row).
+// Shorts cards link to /shorts/<id>; the anchor is usually aria-hidden, so the
+// mic is mounted inside the card's thumbnail host, never on the title link.
 const SHORTS_ANCHOR_SELECTOR =
   "a.reel-item-endpoint[href*='/shorts/'], a#thumbnail[href*='/shorts/']";
-const SHORTS_CARD_SELECTOR =
-  "ytd-rich-item-renderer, ytd-video-renderer, ytd-reel-item-renderer, " +
-  "ytm-shorts-lockup-view-model-v2, ytm-shorts-lockup-view-model, " +
-  "ytd-grid-video-renderer, ytd-compact-video-renderer";
+// Every card kind YouTube uses for a single video: search results and history
+// (ytd-video-renderer), the home grid and channel pages (ytd-rich-item-renderer),
+// the watch sidebar (ytd-compact-video-renderer), playlists (both the legacy
+// renderer and yt-lockup-view-model rows), and Shorts shelves.
+const CARD_SELECTOR =
+  "ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, " +
+  "ytd-grid-video-renderer, ytd-playlist-video-renderer, ytd-reel-item-renderer, " +
+  "ytd-playlist-panel-video-renderer, ytm-shorts-lockup-view-model-v2, " +
+  "ytm-shorts-lockup-view-model, yt-lockup-view-model";
+// Anchors that point at a video thumbnail. Matching the thumbnail anchor (not
+// every watch link) keeps the mic off title, channel and action links.
+const CARD_ANCHOR_SELECTOR =
+  SHORTS_ANCHOR_SELECTOR +
+  ", ytd-thumbnail a#thumbnail[href*='watch?v=']" +
+  ", a.ytLockupViewModelContentImage[href*='watch?v=']";
 const IS_SAFARI = /\bVersion\/[\d.]+.*\bSafari\//.test(navigator.userAgent);
 // Long videos transcribed by Whisper on CPU can take well over 30 minutes;
 // keep the client watchdog longer than the native host's transcription limit
@@ -243,11 +254,13 @@ function showToast(message, isError) {
 
 function resetBtn(btn) {
   delete btn.dataset.transcribing;
+  delete btn.dataset.result;
   btn.style.transform = "";
-  btn.style.background = "rgba(0,0,0,.3)";
+  btn.style.background = btn.dataset.restBg || "rgba(0,0,0,.3)";
   btn.setAttribute("aria-label", "Transcribe");
   btn.title = "Transcribe";
   btn.replaceChildren(micSvg(24));
+  refreshCardMic(btn);
 }
 
 function spinnerEl() {
@@ -272,11 +285,15 @@ function showWorking(btn) {
   btn.setAttribute("aria-label", "Transcribing");
   btn.title = "Transcribing";
   btn.replaceChildren(spinnerEl());
+  refreshCardMic(btn);
 }
 
 function requestTranscription(url, clientId, finish) {
   if (!IS_SAFARI) {
-    chrome.runtime.sendMessage({ action: "transcribe", url, clientId }, finish);
+    chrome.runtime.sendMessage(
+      { action: "transcribe", url, clientId, browser: "chrome" },
+      finish,
+    );
     return;
   }
 
@@ -302,7 +319,10 @@ function requestTranscription(url, clientId, finish) {
     }, 3000);
   };
 
-  chrome.runtime.sendMessage({ action: "safari_start_transcribe", url }, receive);
+  chrome.runtime.sendMessage(
+    { action: "safari_start_transcribe", url, browser: "safari" },
+    receive,
+  );
 }
 
 // A button outlives the YouTube renderer it was added to: the feed reuses a
@@ -318,12 +338,14 @@ function currentUrlFor(btn) {
   ) {
     return getCurrentVideoUrl();
   }
-  if (btn.dataset.shortsThumbnail === "1") {
-    const card = btn.closest(SHORTS_CARD_SELECTOR);
-    const anchor = card?.querySelector(SHORTS_ANCHOR_SELECTOR);
-    return anchor ? getVideoUrl(anchor) : null;
-  }
-  return getVideoUrl(btn);
+  // Card mics live inside the card's thumbnail host, which is not always
+  // inside the thumbnail anchor (legacy ytd-thumbnail puts the anchor inside
+  // the host). Resolve from the live card so a recycled card keeps pointing at
+  // the video it currently shows.
+  if (thumbnailLink(btn)) return getVideoUrl(btn);
+  const card = btn.closest(CARD_SELECTOR) || btn.parentElement;
+  const anchor = card?.querySelector(CARD_ANCHOR_SELECTOR);
+  return anchor ? getVideoUrl(anchor) : null;
 }
 
 // Keep the cached URL in sync with the card the button is currently on. Drop
@@ -390,6 +412,7 @@ function handleClick(btn, fallbackUrl) {
         const message = response?.message || runtimeError?.message || "No transcription result received";
         showToast("Error: " + message, true);
       } else {
+        btn.dataset.result = "1";
         btn.replaceChildren(checkSvg());
         btn.style.background = "rgba(76,175,80,.9)";
         const modelName = response?.model_display || response?.model;
@@ -443,21 +466,6 @@ function makeBtn(url) {
   return btn;
 }
 
-// A smaller, always-visible button for the Shorts card metadata row. Inline
-// placement keeps it next to the view count instead of a hover-only overlay
-// that vanishes as soon as the pointer leaves the thumbnail.
-function makeInlineBtn(url) {
-  const btn = makeBtn(url);
-  btn.style.display = "inline-flex";
-  btn.style.width = "24px";
-  btn.style.height = "24px";
-  btn.style.flex = "0 0 auto";
-  btn.style.verticalAlign = "middle";
-  btn.style.background = "rgba(255,255,255,.14)";
-  btn.replaceChildren(micSvg(16));
-  return btn;
-}
-
 // YouTube's #movie_player is a custom element that replaces addEventListener
 // with its internal player API, so DOM listeners attached to it never fire.
 // Walk up to the nearest element with the native implementation.
@@ -466,6 +474,17 @@ function nativeListenerHost(el) {
     el = el.parentElement;
   }
   return el || document.body;
+}
+
+// Touch screens have no hover, so the mic must stay visible there.
+const NO_HOVER = typeof matchMedia === "function"
+  ? matchMedia("(hover: none)")
+  : null;
+
+function setBtnVisible(btn, visible) {
+  const shown = NO_HOVER?.matches ? true : visible;
+  btn.style.opacity = shown ? "1" : "0";
+  btn.style.pointerEvents = shown ? "auto" : "none";
 }
 
 function showOnHover(btn, container) {
@@ -481,175 +500,173 @@ function showOnHover(btn, container) {
   host.addEventListener("mouseleave", () => setVisible(false));
 }
 
-function addToNewUi(overlay) {
-  if (IS_SAFARI) {
-    const thumbnail = thumbnailLink(overlay);
-    if (thumbnail) addToThumbnail(thumbnail);
-    return;
-  }
-  if (overlay.querySelector("." + BTN_CLASS)) {
-    syncButtonUrl(overlay.querySelector("." + BTN_CLASS));
-    return;
-  }
-  const url = getVideoUrl(overlay);
-  if (!url) return;
+// Card mics appear while the pointer is anywhere on the card — thumbnail,
+// hover preview, title/description or the action buttons — and hide again when
+// it leaves. Hover is resolved from the pointer position instead of per-card
+// mouseenter/mouseleave: YouTube replaces the thumbnail with a preview that can
+// be hosted outside the card, so the card's own mouseleave fired while the
+// pointer was still on the video and hid the mic mid-preview.
+const cardHover = new WeakMap();
+const cardButtons = new Map();
+let hoverCard = null;
+let pointer = null;
+let pointerFrame = 0;
 
-  overlay.closest("yt-lockup-view-model")
-    ?.querySelector("[data-lockup-thumbnail='1']")
-    ?.remove();
-
-  const wrapper = document.createElement("div");
-  wrapper.className = "ytThumbnailHoverOverlayToggleActionsViewModelButton";
-  const btn = makeBtn(url);
-  wrapper.appendChild(btn);
-  overlay.appendChild(wrapper);
-}
-
-function addToLockup(lockup) {
-  const thumbnail = lockup.querySelector(
-    "a.ytLockupViewModelContentImage, a[href*='watch?v=']",
-  );
-  if (!thumbnail) return;
-
-  if (!IS_SAFARI && lockup.querySelector("yt-thumbnail-hover-overlay-toggle-actions-view-model")) {
-    thumbnail.querySelector("[data-lockup-thumbnail='1']")?.remove();
-    return;
-  }
-  addToThumbnail(thumbnail);
-}
-
-function addToThumbnail(thumbnail) {
-  const existing = thumbnail.querySelector("[data-lockup-thumbnail='1']");
-  if (existing) {
-    syncButtonUrl(existing);
-    return;
-  }
-  const url = getVideoUrl(thumbnail);
-  if (!url) return;
-
-  const btn = makeBtn(url);
-  btn.dataset.lockupThumbnail = "1";
-  btn.style.position = "absolute";
-  // Safari's preview can replace its action stack or render it in shadow DOM.
-  // Keep the mic on the thumbnail itself, below the mute and caption toggles.
-  btn.style.top = IS_SAFARI ? "min(96px, max(0px, calc(100% - 36px)))" : "8px";
-  btn.style.right = "8px";
-  btn.style.zIndex = IS_SAFARI ? "100" : "10";
-  thumbnail.style.position = "relative";
-  thumbnail.appendChild(btn);
-  showOnHover(btn, thumbnail);
-}
-
-function addToOldUi(overlaysEl) {
-  const existing = overlaysEl.querySelector("." + BTN_CLASS);
-  if (existing) {
-    syncButtonUrl(existing);
-    return;
-  }
-  const url = getVideoUrl(overlaysEl);
-  if (!url) return;
-
-  const btn = makeBtn(url);
-  btn.style.position = "absolute";
-  btn.style.bottom = "4px";
-  btn.style.right = "4px";
-  btn.style.zIndex = "10";
-  overlaysEl.style.position = "relative";
-  overlaysEl.appendChild(btn);
-
-  const thumb = overlaysEl.closest("ytd-thumbnail");
-  if (thumb) showOnHover(btn, thumb);
-}
-
-// YouTube renamed the Shorts reel element (ytd-reel-video-renderer became a
-// -cow custom element), so match both spellings.
-const SHORTS_REEL_SELECTOR =
-  "ytd-reel-video-renderer, ytd-reel-video-renderer-cow";
-
-const SHORTS_META_SELECTOR =
-  ".shortsLockupViewModelHostOutsideMetadataSubhead, " +
-  "[class*='shortsLockupViewModelHostMetadataSubhead'], " +
-  "#metadata-line, .inline-metadata-wrapper";
-
-// The card row that shows the view count, if this card has one. Safari and
-// older layouts do not always use the same wrapper, so fall back to the small
-// leaf whose text is a view count.
-function shortsMetaHost(root) {
-  const known = root.querySelector(SHORTS_META_SELECTOR);
-  if (known) return known;
-  for (const el of root.querySelectorAll("span, div, yt-formatted-string")) {
-    if (el.children.length) continue;
-    const text = el.textContent.trim();
-    if (text && text.length <= 30 && /\bviews?\b|\bwatching\b/i.test(text)) {
-      return el.parentElement || el;
+// The topmost registered card under the pointer. Walks up from every element in
+// the hit stack (preview portals included) until it finds a card we own.
+function cardButtonAt(x, y) {
+  for (const el of document.elementsFromPoint(x, y)) {
+    for (let node = el; node; node = node.parentElement) {
+      if (cardButtons.has(node)) return node;
     }
   }
   return null;
 }
 
-// The metadata is usually inside the Shorts lockup, but some layouts keep it
-// on the enclosing grid cell. Prefer whichever cell actually owns a views row.
-function shortsCellFor(anchor, card) {
-  const cell = anchor.closest(
-    "ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, " +
-    "ytd-reel-item-renderer, ytd-compact-video-renderer",
-  ) || card;
-  return { cell, host: shortsMetaHost(cell) || shortsMetaHost(card) };
+function setHoverCard(card) {
+  if (card === hoverCard) return;
+  const prev = hoverCard && cardButtons.get(hoverCard);
+  if (prev && prev.dataset.transcribing !== "1") setBtnVisible(prev, false);
+  hoverCard = card;
+  const next = card && cardButtons.get(card);
+  if (next) setBtnVisible(next, true);
 }
 
-function mountShortsBtn(btn, card, metaHost) {
-  if (metaHost) {
-    if (metaHost.matches("[class*='MetadataSubhead']")) {
-      // Put the views text and the mic on one line. Drop aria-hidden so the
-      // mic (and the view count) stay reachable, since only the title link
-      // needs to be the single accessible entry for the card.
-      metaHost.style.display = "flex";
-      metaHost.style.alignItems = "center";
-      metaHost.style.gap = "6px";
-      metaHost.removeAttribute("aria-hidden");
-    }
-    btn.style.position = "";
-    btn.style.top = "";
-    btn.style.right = "";
-    btn.style.zIndex = "";
-    btn.style.marginLeft = "";
-    if (btn.parentElement !== metaHost) metaHost.appendChild(btn);
-  } else {
-    // No metadata row (yet): fall back to a persistent thumbnail overlay.
-    btn.style.marginLeft = "";
-    btn.style.position = "absolute";
-    btn.style.top = "8px";
-    btn.style.right = "8px";
-    btn.style.zIndex = "10";
-    if (getComputedStyle(card).position === "static") {
-      card.style.position = "relative";
-    }
-    if (btn.parentElement !== card) card.appendChild(btn);
-  }
-  // Always visible: this mic must not depend on hover.
-  btn.style.opacity = "1";
-  btn.style.pointerEvents = "auto";
+function refreshCardMic(btn) {
+  const bound = cardHover.get(btn);
+  if (!bound) return;
+  setBtnVisible(btn, bound.card === hoverCard || btn.dataset.transcribing === "1");
 }
 
-// Shorts shelves (home, channel, history) render a vertical card whose
-// /shorts/<id> endpoint sets aria-hidden. Put the mic inline in the card
-// metadata next to the view count, so it stays visible instead of being a
-// hover-only overlay over the thumbnail.
-function addToShortsThumbnail(anchor) {
-  const card = anchor.closest(SHORTS_CARD_SELECTOR) || anchor;
-  const { cell, host } = shortsCellFor(anchor, card);
-  let btn = card.querySelector("[data-shorts-thumbnail='1']");
+function showOnCardHover(btn, card) {
+  const bound = cardHover.get(btn);
+  if (bound?.card === card) return;
+  if (bound) cardButtons.delete(bound.card);
+  cardHover.set(btn, { card });
+  cardButtons.set(card, btn);
+  btn.style.transition = "opacity .15s,transform .2s,background .3s";
+  setBtnVisible(btn, card === hoverCard || btn.dataset.transcribing === "1");
+}
+
+function trackPointer() {
+  const run = () => {
+    pointerFrame = 0;
+    if (pointer) setHoverCard(cardButtonAt(pointer.x, pointer.y));
+  };
+  const schedule = () => {
+    if (pointer && !pointerFrame) pointerFrame = requestAnimationFrame(run);
+  };
+
+  document.addEventListener("pointermove", (e) => {
+    pointer = { x: e.clientX, y: e.clientY };
+    schedule();
+  }, { passive: true });
+  window.addEventListener("scroll", schedule, { passive: true });
+  // mouseout bubbles, mouseleave on document does not.
+  document.addEventListener("mouseout", (e) => {
+    if (e.relatedTarget) return;
+    pointer = null;
+    setHoverCard(null);
+  });
+}
+
+trackPointer();
+
+// The element painting the thumbnail: the new UI uses yt-thumbnail-view-model,
+// the legacy renderers use ytd-thumbnail (already position:relative), and a
+// fallback covers Shorts anchors without either wrapper.
+function thumbHostFor(anchor) {
+  return (
+    anchor.closest("yt-thumbnail-view-model") ||
+    anchor.closest("ytd-thumbnail") ||
+    anchor
+  );
+}
+
+// Grid cards get their mic in the card's #content box rather than on the
+// thumbnail: the thumbnail's bottom-right corner is taken by the duration badge
+// (and the hover preview), so the mic used to cover the timestamp. #content
+// spans the whole card, so pinning to its bottom-right leaves the thumbnail
+// clear. Shorts lockups in the grid keep the thumbnail mount — their card is a
+// tall shelf cell, not a single video.
+function richContentHost(anchor) {
+  if (
+    anchor.closest(
+      "ytd-reel-item-renderer, ytm-shorts-lockup-view-model, " +
+      "ytm-shorts-lockup-view-model-v2",
+    )
+  ) return null;
+  const card = anchor.closest("ytd-rich-item-renderer");
+  return card?.querySelector(":scope > #content") || null;
+}
+
+// The card's own "⋮" menu hugs the #content bottom-right corner, so the mic
+// must clear it. Measure it instead of hardcoding: the menu's inset differs
+// between the lockup UI and the legacy rich-grid markup.
+function cardMenuInset(host) {
+  const menu =
+    host.querySelector(".ytLockupMetadataViewModelMenuButton") ||
+    host.querySelector("yt-lockup-metadata-view-model ytd-menu-renderer") ||
+    host.querySelector("ytd-menu-renderer") ||
+    host.querySelector("#menu");
+  if (!menu) return 8;
+  const inset = Math.round(
+    host.getBoundingClientRect().right - menu.getBoundingClientRect().left,
+  );
+  // A menu far in from the edge is not the card action; keep the plain corner.
+  return inset > 0 && inset < 80 ? inset + 4 : 8;
+}
+
+// One mic per card, pinned to the bottom-right corner of its card, hidden until
+// the card is hovered. Using our own absolutely positioned button (instead of
+// YouTube's hover-overlay action stack) keeps it independent of the renderer
+// version and identical in search, home, history, Watch Later and playlists.
+function addToCard(anchor) {
+  const richHost = richContentHost(anchor);
+  const host = richHost || thumbHostFor(anchor);
+  // Prefer the outer grid cell where one exists, so the mic also appears while
+  // the pointer is on the card's padding, title, metadata or action buttons.
+  const card =
+    anchor.closest("ytd-rich-item-renderer") ||
+    anchor.closest(CARD_SELECTOR) ||
+    host;
+  let btn = host.querySelector("." + BTN_CLASS);
 
   if (btn) {
     if (!syncButtonUrl(btn)) return;
   } else {
     const url = getVideoUrl(anchor);
     if (!url) return;
-    btn = makeInlineBtn(url);
-    btn.dataset.shortsThumbnail = "1";
+    btn = makeBtn(url);
+    btn.dataset.cardThumb = "1";
   }
-  mountShortsBtn(btn, cell, host);
+
+  // Off the thumbnail the mic sits on page background rather than a video
+  // still, so it needs a darker chip to keep the white icon legible in both
+  // themes. Only touch the background when no success check is showing.
+  const restBg = richHost ? "rgba(0,0,0,.6)" : "rgba(0,0,0,.3)";
+  if (btn.dataset.restBg !== restBg) {
+    btn.dataset.restBg = restBg;
+    if (!btn.dataset.transcribing && !btn.dataset.result) {
+      btn.style.background = restBg;
+    }
+  }
+
+  if (getComputedStyle(host).position === "static") host.style.position = "relative";
+  btn.style.position = "absolute";
+  btn.style.top = "auto";
+  btn.style.left = "auto";
+  btn.style.bottom = "8px";
+  btn.style.right = (richHost ? cardMenuInset(host) : 8) + "px";
+  btn.style.zIndex = "1000";
+  if (btn.parentElement !== host) host.appendChild(btn);
+  showOnCardHover(btn, card);
 }
+
+// YouTube renamed the Shorts reel element (ytd-reel-video-renderer became a
+// -cow custom element), so match both spellings.
+const SHORTS_REEL_SELECTOR =
+  "ytd-reel-video-renderer, ytd-reel-video-renderer-cow";
 
 // The Shorts player stacks its actions (like, comment, share, remix) in a
 // right-hand column. Joining that column puts the mic where the other buttons
@@ -674,9 +691,10 @@ function shortsReelOnScreen(el) {
   return r.width > 0 && r.bottom > 0 && r.top < innerHeight;
 }
 
-// Two mics ride on the playing short: one in YouTube's action column, next to
-// the like/comment/share buttons, and one overlaid on the video itself, below
-// the auto-hiding top control row. Both stay visible without any hover.
+// The playing short gets a mic in YouTube's right-hand action column, next to
+// the like/comment/share buttons, so it behaves like the other actions. Only
+// when a layout has no action bar does it fall back to a floating overlay,
+// which is pruned again as soon as the column appears.
 function styleShortsBarBtn(btn) {
   if (btn.dataset.shortsMode === "bar") return;
   btn.dataset.shortsMode = "bar";
@@ -704,7 +722,7 @@ function styleShortsOverlayBtn(btn) {
 
 function addShortsBarBtn(reel, url) {
   const bar = shortsActionBar(reel);
-  if (!bar) return;
+  if (!bar) return false;
   let btn =
     bar.querySelector("[data-shorts-player='1']") ||
     reel.querySelector("[data-shorts-player='1']");
@@ -716,6 +734,8 @@ function addShortsBarBtn(reel, url) {
   }
   styleShortsBarBtn(btn);
   if (btn.parentElement !== bar) bar.insertBefore(btn, bar.firstChild);
+  reel.querySelector("[data-shorts-overlay='1']")?.remove();
+  return true;
 }
 
 function addShortsOverlayBtn(reel, url) {
@@ -754,8 +774,7 @@ function addToShortsPlayer(reel) {
   if (!shortsReelOnScreen(reel)) return;
   const url = getCurrentVideoUrl();
   if (!url) return;
-  addShortsBarBtn(reel, url);
-  addShortsOverlayBtn(reel, url);
+  if (!addShortsBarBtn(reel, url)) addShortsOverlayBtn(reel, url);
 }
 
 // Shorts pages and the miniplayer keep an inactive #movie_player with no
@@ -802,10 +821,12 @@ function scan() {
   // Refresh before adding: a recycled card keeps its old button, so its
   // cached URL must follow the anchor YouTube currently points it at.
   document.querySelectorAll("." + BTN_CLASS).forEach(syncButtonUrl);
-  document.querySelectorAll("yt-lockup-view-model").forEach(addToLockup);
-  document.querySelectorAll("yt-thumbnail-hover-overlay-toggle-actions-view-model").forEach(addToNewUi);
-  document.querySelectorAll("#overlays").forEach(addToOldUi);
-  document.querySelectorAll(SHORTS_ANCHOR_SELECTOR).forEach(addToShortsThumbnail);
+  for (const [card, btn] of cardButtons) {
+    if (btn.isConnected) continue;
+    cardButtons.delete(card);
+    if (hoverCard === card) hoverCard = null;
+  }
+  document.querySelectorAll(CARD_ANCHOR_SELECTOR).forEach(addToCard);
   pruneShortsPlayerBtns();
   document.querySelectorAll(SHORTS_REEL_SELECTOR).forEach(addToShortsPlayer);
   document.querySelectorAll("#movie_player").forEach(addToWatchPlayerWhenSized);
