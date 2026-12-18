@@ -14,11 +14,17 @@ const CARD_SELECTOR =
   "ytd-playlist-panel-video-renderer, ytm-shorts-lockup-view-model-v2, " +
   "ytm-shorts-lockup-view-model, yt-lockup-view-model";
 // Anchors that point at a video thumbnail. Matching the thumbnail anchor (not
-// every watch link) keeps the mic off title, channel and action links.
+// every watch link) keeps the mic off title, channel and action links. The
+// thumbnail wrapper's exact anchor class/id varies between layouts and browser
+// experiments, so match it through its wrapper as well.
 const CARD_ANCHOR_SELECTOR =
   SHORTS_ANCHOR_SELECTOR +
   ", ytd-thumbnail a#thumbnail[href*='watch?v=']" +
-  ", a.ytLockupViewModelContentImage[href*='watch?v=']";
+  ", a.ytLockupViewModelContentImage[href*='watch?v=']" +
+  ", a.yt-lockup-view-model__content-image[href*='watch?v=']" +
+  ", a#thumbnail[href*='watch?v=']" +
+  ", a[href*='watch?v='] > yt-thumbnail-view-model" +
+  ", a[href*='watch?v='] > ytd-thumbnail";
 const IS_SAFARI = /\bVersion\/[\d.]+.*\bSafari\//.test(navigator.userAgent);
 // Long videos transcribed by Whisper on CPU can take well over 30 minutes;
 // keep the client watchdog longer than the native host's transcription limit
@@ -512,12 +518,38 @@ let hoverCard = null;
 let pointer = null;
 let pointerFrame = 0;
 
+// Pure CSS fallback: shows the mic whenever its card itself is :hover, even if
+// pointer tracking misses (a preview portal in the hit stack, or a pointer
+// event not reaching the content script). Pointer-position tracking below also
+// keeps it visible while an external preview is hovered.
+let cardHoverStyleAdded = false;
+function ensureCardHoverStyle() {
+  if (cardHoverStyleAdded) return;
+  cardHoverStyleAdded = true;
+  const style = document.createElement("style");
+  style.id = "jk-yt-transcribe-card-hover-style";
+  style.textContent = CARD_SELECTOR.split(",")
+    .map((selector) => `${selector.trim()}:hover .${BTN_CLASS}`)
+    .join(",") +
+    `{opacity:1 !important;pointer-events:auto !important;}`;
+  (document.head || document.documentElement).appendChild(style);
+}
+
 // The topmost registered card under the pointer. Walks up from every element in
-// the hit stack (preview portals included) until it finds a card we own.
+// the hit stack (preview portals included) until it finds a card we own. Falls
+// back to the cards' own boxes in case the hit-test list omits the card behind
+// a hover-preview portal.
 function cardButtonAt(x, y) {
   for (const el of document.elementsFromPoint(x, y)) {
     for (let node = el; node; node = node.parentElement) {
       if (cardButtons.has(node)) return node;
+    }
+  }
+  for (const card of cardButtons.keys()) {
+    if (!card.isConnected) continue;
+    const rect = card.getBoundingClientRect();
+    if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+      return card;
     }
   }
   return null;
@@ -557,10 +589,14 @@ function trackPointer() {
     if (pointer && !pointerFrame) pointerFrame = requestAnimationFrame(run);
   };
 
-  document.addEventListener("pointermove", (e) => {
+  const onMove = (e) => {
     pointer = { x: e.clientX, y: e.clientY };
     schedule();
-  }, { passive: true });
+  };
+  document.addEventListener("pointermove", onMove, { passive: true });
+  // Older WebKit builds only dispatch mouse events; pointermove is preferred
+  // but mousemove is harmless duplication and keeps hover working there too.
+  document.addEventListener("mousemove", onMove, { passive: true });
   window.addEventListener("scroll", schedule, { passive: true });
   // mouseout bubbles, mouseleave on document does not.
   document.addEventListener("mouseout", (e) => {
@@ -602,19 +638,43 @@ function richContentHost(anchor) {
 
 // The card's own "⋮" menu hugs the #content bottom-right corner, so the mic
 // must clear it. Measure it instead of hardcoding: the menu's inset differs
-// between the lockup UI and the legacy rich-grid markup.
+// between the lockup UI and the legacy rich-grid markup. Measuring forces
+// layout, so cache per host and only re-measure after a resize (the scan runs
+// repeatedly while YouTube mutates the page).
+let menuInsetVersion = 0;
+const menuInsetCache = new WeakMap();
+if (typeof addEventListener === "function") {
+  addEventListener("resize", () => { menuInsetVersion++; }, { passive: true });
+}
+
 function cardMenuInset(host) {
+  const cached = menuInsetCache.get(host);
+  if (cached && cached.version === menuInsetVersion) return cached.inset;
   const menu =
     host.querySelector(".ytLockupMetadataViewModelMenuButton") ||
     host.querySelector("yt-lockup-metadata-view-model ytd-menu-renderer") ||
     host.querySelector("ytd-menu-renderer") ||
     host.querySelector("#menu");
-  if (!menu) return 8;
-  const inset = Math.round(
-    host.getBoundingClientRect().right - menu.getBoundingClientRect().left,
-  );
-  // A menu far in from the edge is not the card action; keep the plain corner.
-  return inset > 0 && inset < 80 ? inset + 4 : 8;
+  let inset = 8;
+  if (menu) {
+    const measured = Math.round(
+      host.getBoundingClientRect().right - menu.getBoundingClientRect().left,
+    );
+    // A menu far in from the edge is not the card action; keep the plain corner.
+    if (measured > 0 && measured < 80) inset = measured + 4;
+  }
+  menuInsetCache.set(host, { version: menuInsetVersion, inset });
+  return inset;
+}
+
+// Whether we already ensured a positioning context for a host. Querying
+// getComputedStyle forces a style recalc, so only do it the first time a host
+// gets a button.
+const positionedHosts = new WeakSet();
+function ensurePositioned(host) {
+  if (positionedHosts.has(host)) return;
+  if (getComputedStyle(host).position === "static") host.style.position = "relative";
+  positionedHosts.add(host);
 }
 
 // One mic per card, pinned to the bottom-right corner of its card, hidden until
@@ -652,7 +712,7 @@ function addToCard(anchor) {
     }
   }
 
-  if (getComputedStyle(host).position === "static") host.style.position = "relative";
+  ensurePositioned(host);
   btn.style.position = "absolute";
   btn.style.top = "auto";
   btn.style.left = "auto";
@@ -757,7 +817,7 @@ function addShortsOverlayBtn(reel, url) {
   btn.style.zIndex = "1000";
   btn.style.opacity = "1";
   btn.style.pointerEvents = "auto";
-  if (getComputedStyle(host).position === "static") host.style.position = "relative";
+  ensurePositioned(host);
   if (btn.parentElement !== host) host.appendChild(btn);
 }
 
@@ -818,6 +878,7 @@ function addToWatchPlayer(player) {
 }
 
 function scan() {
+  ensureCardHoverStyle();
   // Refresh before adding: a recycled card keeps its old button, so its
   // cached URL must follow the anchor YouTube currently points it at.
   document.querySelectorAll("." + BTN_CLASS).forEach(syncButtonUrl);
@@ -832,7 +893,27 @@ function scan() {
   document.querySelectorAll("#movie_player").forEach(addToWatchPlayerWhenSized);
 }
 
-const obs = new MutationObserver(() => scan());
+// YouTube mutates the DOM constantly (playback timeline, hover previews,
+// controls, comments — often many times per frame). Running the full-document
+// scan synchronously from every mutation record blocks the main thread and
+// triggers the browser's "page unresponsive" dialog, so coalesce bursts into
+// at most one scan per interval. The scan walks the whole document, so
+// scheduling the next one a little later loses nothing.
+const MIN_SCAN_INTERVAL_MS = 250;
+let scanTimer = null;
+let lastScanAt = 0;
+
+function scheduleScan() {
+  if (scanTimer) return;
+  const wait = Math.max(0, MIN_SCAN_INTERVAL_MS - (Date.now() - lastScanAt));
+  scanTimer = setTimeout(() => {
+    scanTimer = null;
+    lastScanAt = Date.now();
+    scan();
+  }, wait);
+}
+
+const obs = new MutationObserver(scheduleScan);
 // href changes in place are how YouTube recycles cards; childList alone misses
 // them, leaving the button pointing at the previous video.
 obs.observe(document.body, {
@@ -841,4 +922,7 @@ obs.observe(document.body, {
   attributes: true,
   attributeFilter: ["href"],
 });
+// Shorts mics are pruned/added based on which reel is on screen, so scrolling
+// needs a rescan even without DOM mutations.
+window.addEventListener("scroll", scheduleScan, { passive: true });
 scan();
