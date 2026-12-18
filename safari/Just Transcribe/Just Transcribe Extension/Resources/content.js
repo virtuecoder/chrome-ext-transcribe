@@ -728,6 +728,19 @@ function addToCard(anchor) {
 const SHORTS_REEL_SELECTOR =
   "ytd-reel-video-renderer, ytd-reel-video-renderer-cow";
 
+// Shorts reels and their mics are tracked as they appear so scroll handling
+// only touches the handful of live reels instead of rescanning the document.
+const shortsReels = new Set();
+const shortsPlayerBtns = new Set();
+
+const RELEVANT_SELECTOR =
+  CARD_ANCHOR_SELECTOR + ", " + SHORTS_REEL_SELECTOR + ", #movie_player";
+const OWN_UI_SELECTOR =
+  "." + BTN_CLASS +
+  ", #" + STATUS_TOAST_ID +
+  ", #jk-yt-transcribe-card-hover-style" +
+  ", #jk-yt-transcribe-spinner-style";
+
 // The Shorts player stacks its actions (like, comment, share, remix) in a
 // right-hand column. Joining that column puts the mic where the other buttons
 // are, and lets YouTube's own layout keep it in place. Prepend, not append:
@@ -792,6 +805,7 @@ function addShortsBarBtn(reel, url) {
     btn = makeBtn(url);
     btn.dataset.shortsPlayer = "1";
   }
+  shortsPlayerBtns.add(btn);
   styleShortsBarBtn(btn);
   if (btn.parentElement !== bar) bar.insertBefore(btn, bar.firstChild);
   reel.querySelector("[data-shorts-overlay='1']")?.remove();
@@ -809,6 +823,7 @@ function addShortsOverlayBtn(reel, url) {
     btn = makeBtn(url);
     btn.dataset.shortsOverlay = "1";
   }
+  shortsPlayerBtns.add(btn);
   styleShortsOverlayBtn(btn);
   btn.style.position = "absolute";
   btn.style.top = "72px";
@@ -824,10 +839,15 @@ function addShortsOverlayBtn(reel, url) {
 // The mics travel with the reel they were added to. Once that reel is swiped
 // away, drop them so a session never accumulates hidden buttons.
 function pruneShortsPlayerBtns() {
-  const selector = "[data-shorts-player='1'], [data-shorts-overlay='1']";
-  document.querySelectorAll(selector).forEach((btn) => {
-    if (!shortsReelOnScreen(btn)) btn.remove();
-  });
+  for (const btn of shortsPlayerBtns) {
+    if (!btn.isConnected) {
+      shortsPlayerBtns.delete(btn);
+      continue;
+    }
+    if (shortsReelOnScreen(btn)) continue;
+    btn.remove();
+    shortsPlayerBtns.delete(btn);
+  }
 }
 
 function addToShortsPlayer(reel) {
@@ -835,6 +855,17 @@ function addToShortsPlayer(reel) {
   const url = getCurrentVideoUrl();
   if (!url) return;
   if (!addShortsBarBtn(reel, url)) addShortsOverlayBtn(reel, url);
+}
+
+function updateShortsPlayers() {
+  pruneShortsPlayerBtns();
+  for (const reel of shortsReels) {
+    if (!reel.isConnected) {
+      shortsReels.delete(reel);
+      continue;
+    }
+    addToShortsPlayer(reel);
+  }
 }
 
 // Shorts pages and the miniplayer keep an inactive #movie_player with no
@@ -877,43 +908,104 @@ function addToWatchPlayer(player) {
   showOnHover(btn, player);
 }
 
-function scan() {
-  ensureCardHoverStyle();
-  // Refresh before adding: a recycled card keeps its old button, so its
-  // cached URL must follow the anchor YouTube currently points it at.
-  document.querySelectorAll("." + BTN_CLASS).forEach(syncButtonUrl);
+function pruneDisconnectedCardButtons() {
   for (const [card, btn] of cardButtons) {
     if (btn.isConnected) continue;
     cardButtons.delete(card);
     if (hoverCard === card) hoverCard = null;
   }
+}
+
+function scan() {
+  ensureCardHoverStyle();
+  // Refresh before adding: a recycled card keeps its old button, so its
+  // cached URL must follow the anchor YouTube currently points it at.
+  document.querySelectorAll("." + BTN_CLASS).forEach(syncButtonUrl);
+  pruneDisconnectedCardButtons();
   document.querySelectorAll(CARD_ANCHOR_SELECTOR).forEach(addToCard);
-  pruneShortsPlayerBtns();
-  document.querySelectorAll(SHORTS_REEL_SELECTOR).forEach(addToShortsPlayer);
+  document.querySelectorAll(SHORTS_REEL_SELECTOR).forEach((reel) => {
+    shortsReels.add(reel);
+  });
+  updateShortsPlayers();
   document.querySelectorAll("#movie_player").forEach(addToWatchPlayerWhenSized);
 }
 
-// YouTube mutates the DOM constantly (playback timeline, hover previews,
-// controls, comments — often many times per frame). Running the full-document
-// scan synchronously from every mutation record blocks the main thread and
-// triggers the browser's "page unresponsive" dialog, so coalesce bursts into
-// at most one scan per interval. The scan walks the whole document, so
-// scheduling the next one a little later loses nothing.
-const MIN_SCAN_INTERVAL_MS = 250;
-let scanTimer = null;
-let lastScanAt = 0;
-
-function scheduleScan() {
-  if (scanTimer) return;
-  const wait = Math.max(0, MIN_SCAN_INTERVAL_MS - (Date.now() - lastScanAt));
-  scanTimer = setTimeout(() => {
-    scanTimer = null;
-    lastScanAt = Date.now();
-    scan();
-  }, wait);
+function isOwnUiNode(node) {
+  return node.nodeType === 1 && Boolean(node.closest(OWN_UI_SELECTOR));
 }
 
-const obs = new MutationObserver(scheduleScan);
+function handleRelevant(el) {
+  if (el.matches(CARD_ANCHOR_SELECTOR)) addToCard(el);
+  if (el.matches(SHORTS_REEL_SELECTOR)) {
+    shortsReels.add(el);
+    addToShortsPlayer(el);
+  }
+  if (el.id === "movie_player") addToWatchPlayerWhenSized(el);
+}
+
+// Walk only a newly added subtree instead of the whole document. YouTube's
+// DOM churns constantly (timeline, previews, controls, comments); almost all
+// of those mutations add nodes that contain none of our mount points.
+function processRoot(node) {
+  if (!node || node.nodeType !== 1 || isOwnUiNode(node)) return;
+  if (node.matches(RELEVANT_SELECTOR)) handleRelevant(node);
+  if (!node.firstElementChild) return;
+  node.querySelectorAll(RELEVANT_SELECTOR).forEach(handleRelevant);
+}
+
+function processHrefChange(el) {
+  if (!el || el.nodeType !== 1 || isOwnUiNode(el)) return;
+  // A recycled card keeps its existing button, so resync it (or drop it if
+  // the anchor no longer points at a video) before considering a new mount.
+  const scope =
+    el.closest(CARD_SELECTOR) ||
+    el.closest("yt-thumbnail-view-model, ytd-thumbnail") ||
+    el;
+  scope.querySelectorAll("." + BTN_CLASS).forEach(syncButtonUrl);
+  processRoot(el);
+}
+
+let lastHref = location.href;
+let fullScanTimer = null;
+
+function scheduleFullScan() {
+  if (fullScanTimer) return;
+  fullScanTimer = setTimeout(() => {
+    fullScanTimer = null;
+    scan();
+  }, 50);
+}
+
+function handlePossibleNavigation() {
+  if (location.href === lastHref) return;
+  lastHref = location.href;
+  scheduleFullScan();
+}
+
+const obs = new MutationObserver((records) => {
+  let ownUiRemoved = false;
+  for (const record of records) {
+    if (record.target.nodeType === 1 && record.target.closest(OWN_UI_SELECTOR)) continue;
+    if (record.type === "attributes") {
+      if (record.attributeName === "href") processHrefChange(record.target);
+      continue;
+    }
+    for (const node of record.addedNodes) processRoot(node);
+    for (const node of record.removedNodes) {
+      if (node.nodeType !== 1) continue;
+      if (node.matches(OWN_UI_SELECTOR) || node.querySelector(OWN_UI_SELECTOR)) {
+        ownUiRemoved = true;
+      }
+    }
+  }
+  if (ownUiRemoved) pruneDisconnectedCardButtons();
+  if (location.href !== lastHref) {
+    lastHref = location.href;
+    scheduleFullScan();
+  }
+});
+
+scan();
 // href changes in place are how YouTube recycles cards; childList alone misses
 // them, leaving the button pointing at the previous video.
 obs.observe(document.body, {
@@ -922,7 +1014,16 @@ obs.observe(document.body, {
   attributes: true,
   attributeFilter: ["href"],
 });
-// Shorts mics are pruned/added based on which reel is on screen, so scrolling
-// needs a rescan even without DOM mutations.
-window.addEventListener("scroll", scheduleScan, { passive: true });
-scan();
+document.addEventListener("yt-navigate-finish", handlePossibleNavigation, { passive: true });
+window.addEventListener("yt-navigate-finish", handlePossibleNavigation, { passive: true });
+window.addEventListener("popstate", handlePossibleNavigation, { passive: true });
+// Shorts mics follow the reel on screen; only update our handful of tracked
+// reels/buttons per animation frame while scrolling.
+let scrollUpdateFrame = 0;
+window.addEventListener("scroll", () => {
+  if (!shortsReels.size || scrollUpdateFrame) return;
+  scrollUpdateFrame = requestAnimationFrame(() => {
+    scrollUpdateFrame = 0;
+    updateShortsPlayers();
+  });
+}, { passive: true });
