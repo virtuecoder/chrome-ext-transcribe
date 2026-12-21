@@ -612,8 +612,10 @@ trackPointer();
 // the legacy renderers use ytd-thumbnail (already position:relative), and a
 // fallback covers Shorts anchors without either wrapper.
 function thumbHostFor(anchor) {
+  if (anchor.matches("yt-thumbnail-view-model")) return anchor;
   return (
     anchor.closest("yt-thumbnail-view-model") ||
+    anchor.querySelector("yt-thumbnail-view-model") ||
     anchor.closest("ytd-thumbnail") ||
     anchor
   );
@@ -690,7 +692,15 @@ function addToCard(anchor) {
     anchor.closest("ytd-rich-item-renderer") ||
     anchor.closest(CARD_SELECTOR) ||
     host;
+  const scope = richHost || card;
   let btn = host.querySelector("." + BTN_CLASS);
+  if (!btn) {
+    // Reuse an existing mic in this card (e.g. one mounted before YouTube
+    // swapped the thumbnail wrapper) instead of adding a second one.
+    btn = [...scope.querySelectorAll("." + BTN_CLASS)].find(
+      (b) => b.dataset.cardThumb === "1",
+    );
+  }
 
   if (btn) {
     if (!syncButtonUrl(btn)) return;
@@ -699,6 +709,11 @@ function addToCard(anchor) {
     if (!url) return;
     btn = makeBtn(url);
     btn.dataset.cardThumb = "1";
+  }
+
+  // Drop duplicate card mics left in this card by older mounts.
+  for (const extra of scope.querySelectorAll("." + BTN_CLASS)) {
+    if (extra !== btn && extra.dataset.cardThumb === "1") extra.remove();
   }
 
   // Off the thumbnail the mic sits on page background rather than a video
